@@ -58,6 +58,8 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     private var pending: String? = startUrl?.takeIf { it.isNotBlank() }
     internal var view: WebView? = null
         private set
+    /** The tab whose page opened this one (a link or popup that opens a new window). */
+    internal var opener: WebTab? = null
     private var lookup: Job? = null
     private var postLookup: Job? = null
     private var lookedUp: String? = null
@@ -85,6 +87,11 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         val v = view
         if (v != null && v.canGoBack()) {
             v.goBack()
+            return true
+        }
+        // A tab a page opened: back closes it and goes back to the tab it came from, like Chrome.
+        if (opener?.let { owner.isOpen(it) } == true) {
+            owner.close(this)
             return true
         }
         if (!isHome) {
@@ -246,15 +253,19 @@ class Tabs(
         if (i < 0) return
         t.destroy()
         val left = tabs - t
+        left.forEach { if (it.opener === t) it.opener = null }
         if (left.isEmpty()) {
             val fresh = WebTab(nextId++, this, null)
             list.value = listOf(fresh)
             current.value = fresh
         } else {
             list.value = left
-            if (current.value === t) select(left[(i - 1).coerceAtLeast(0)])
+            // Closing a tab a page opened goes back to that page's tab.
+            if (current.value === t) select(t.opener?.takeIf { it in left } ?: left[(i - 1).coerceAtLeast(0)])
         }
     }
+
+    fun isOpen(t: WebTab) = t in list.value
 
     fun closeAll() {
         list.value.forEach { it.destroy() }
@@ -417,7 +428,9 @@ class Tabs(
 
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
                 if (!isUserGesture && Store.adBlock) return false
+                val from = tabOf(view)
                 val t = newTab(null, select = true)
+                t.opener = from
                 t.url.value = "about:blank"
                 val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
                 transport.webView = t.webView()
