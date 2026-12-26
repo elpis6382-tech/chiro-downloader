@@ -51,13 +51,35 @@ object Direct {
         }
     }
 
-    /**
-     * An address to download, and the ways to ask for it (the next when the site refuses one). [via]: where the
-     * address came from. What was asked and answered is kept in [record], without the addresses' secret parts.
-     */
-    class Source(val url: String, val headers: List<Headers>, val via: String = "") {
-        val record: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+    /** What came back, and the address it came from in the end. */
+    class Got(val data: ByteArray, val url: String)
+
+    /** The browser that played the video. Servers that turn the app itself away still answer it. */
+    interface Browser {
+        fun get(url: String, stopped: () -> Boolean): Got
+        fun close()
     }
+
+    /**
+     * An address to download, and the ways to ask for it: as the app ([headers], the next when the site refuses
+     * one), or through the page's [browser], which goes first with [browserFirst]. [seen]: a list as the page's
+     * player got it, if it did. [via]: where the address came from. What was asked and answered is kept in [record], without
+     * the addresses' secret parts.
+     */
+    class Source(
+        val url: String, val headers: List<Headers>, val via: String = "",
+        val browser: Browser? = null, val browserFirst: Boolean = false, val seen: (String) -> Got? = { null },
+    ) {
+        val record: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+        /** The app was refused and the browser wasn't: next time the browser goes first. */
+        @Volatile var browserHelped = false
+            internal set
+        /** The servers that refused the app. */
+        val refusedBy: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    }
+
+    /** The server answered with an error. */
+    private class HttpError(val code: Int, val host: String) : IOException("HTTP Error $code")
 
     /** Cookies the servers hand out on the way (with a redirect or a playlist, often needed for the pieces). */
     fun newJar() = java.net.CookieManager(null) { uri, c ->
@@ -83,27 +105,44 @@ object Direct {
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         var first: Exception? = null
-        for (s in sources) for (h in s.headers) {
-            try {
-                return download(ctx, s.url, h, File(dir, Integer.toHexString(s.url.hashCode())), name, s.record, stopped, onProgress)
-                    .also { s.record += "성공: ${h.label}" }
-            } catch (e: Stopped) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "direct download of ${s.url} failed", e)
-                s.record += "실패: ${h.label} - ${e.message}"
-                if (first == null) first = e
-                if (!refused(e)) break
+        for (s in sources) {
+            val app = s.headers.map { it.label to (AppNet(it, stopped, s.record) as Net) }
+            // Only streams: a whole file would have to fit into the page's memory.
+            val browser = s.browser?.takeIf { isStream(s.url) }?.let { listOf("브라우저로" to (BrowserNet(it, s.seen, stopped, s.record) as Net)) } ?: emptyList()
+            s.record += "브라우저가 받은 목록: " + if (s.seen(s.url) != null) "있음" else "없음"
+            val ways = if (s.browserFirst) browser + app else app.take(1) + browser + app.drop(1)
+            var turnedAway = false
+            for ((label, net) in ways) {
+                // Other headers only help when it was the headers that were refused.
+                if (net is AppNet && net !== app[0].second && !turnedAway) continue
+                try {
+                    val f = download(ctx, s.url, net, File(dir, Integer.toHexString(s.url.hashCode())), name, s.record, stopped, onProgress)
+                    s.record += "성공: $label"
+                    if (net is BrowserNet && !s.browserFirst) s.browserHelped = true
+                    return f
+                } catch (e: Stopped) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "direct download of ${s.url} failed", e)
+                    s.record += "실패: $label - ${e.message}"
+                    if (first == null) first = e
+                    if (net is AppNet && refused(e)) {
+                        turnedAway = true
+                        if (e is HttpError) s.refusedBy += e.host
+                    }
+                }
             }
         }
         throw first ?: IOException("nothing to download")
     }
 
+    private fun isStream(url: String) = Sniff.kind(url) == 2 || url.substringBefore('?').endsWith(".m3u8", true)
+
     private fun refused(e: Exception) = e.message?.let { "HTTP Error 401" in it || "HTTP Error 403" in it } == true
 
     /** A small text from [s], asked for like a download; null when it can't be read (a quick try, nothing is repeated). */
-    private fun quickText(s: Source, limit: Int): Got? {
-        for (h in s.headers) {
+    private fun quickText(s: Source, limit: Int, headers: List<Headers> = s.headers): Got? {
+        for (h in headers) {
             try {
                 val c = open(s.url, h, quick = true)
                 try {
@@ -128,13 +167,19 @@ object Direct {
     }
 
     /** A playlist's text (its addresses whole, also after a redirect), or null. */
-    fun playlist(s: Source): String? = quickText(s, 2 shl 20)?.let { playlistOf(it, s.url) }
+    fun playlist(s: Source): String? {
+        s.seen(s.url)?.let { g -> playlistOf(g, s.url)?.let { return it } }
+        fun app(h: List<Headers>) = quickText(s, 2 shl 20, h)?.let { playlistOf(it, s.url) }
+        fun browser() = try {
+            s.browser?.get(s.url) { false }?.let { playlistOf(it, s.url) }
+        } catch (_: Exception) {
+            null
+        }
+        return if (s.browserFirst) browser() ?: app(s.headers) else app(s.headers.take(1)) ?: browser() ?: app(s.headers.drop(1))
+    }
 
     /** Data a page's script would fetch, or null. */
     fun data(s: Source): String? = quickText(s, 4 shl 20)?.data?.toString(Charsets.UTF_8)
-
-    /** What came back, and the address it came from in the end. */
-    private class Got(val data: ByteArray, val url: String)
 
     /**
      * A site's own address often only points to a list on another server, and the names in that list belong there:
@@ -148,13 +193,65 @@ object Direct {
 
     /** [onProgress]: bytes so far, total bytes (estimated for streams), share done, bytes per second. */
     fun download(
-        ctx: Context, url: String, h: Headers, dir: File, name: String, record: MutableList<String>? = null,
+        ctx: Context, url: String, h: Headers, dir: File, name: String,
+        stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
+    ): File = download(ctx, url, AppNet(h, stopped, mutableListOf()), dir, name, null, stopped, onProgress)
+
+    private fun download(
+        ctx: Context, url: String, net: Net, dir: File, name: String, record: MutableList<String>?,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         dir.mkdirs()
         val safe = Engine.outputName(name).replace("%%", "%")
-        val isStream = Sniff.kind(url) == 2 || url.substringBefore('?').endsWith(".m3u8", true)
-        return if (isStream) hls(ctx, url, h, dir, safe, record, stopped, onProgress) else file(url, h, dir, safe, record, stopped, onProgress)
+        if (isStream(url)) return hls(ctx, url, net, dir, safe, record, stopped, onProgress)
+        return file(url, (net as AppNet).h, dir, safe, record, stopped, onProgress)
+    }
+
+    /** How the bytes of a stream are fetched. */
+    private interface Net {
+        /** A playlist: every answer goes into the record. */
+        fun list(url: String): Got
+        fun bytes(url: String, counted: AtomicLong? = null): ByteArray
+    }
+
+    /** By the app itself. */
+    private class AppNet(val h: Headers, val stopped: () -> Boolean, val record: MutableList<String>) : Net {
+        override fun list(url: String) = get(url, h, stopped, record = record)
+        override fun bytes(url: String, counted: AtomicLong?) = get(url, h, stopped, counted).data
+    }
+
+    /** By the page's browser. */
+    private class BrowserNet(val b: Browser, val seen: (String) -> Got?, val stopped: () -> Boolean, val record: MutableList<String>) : Net {
+        override fun list(url: String): Got = try {
+            b.get(url, stopped).also { note("200", it.url, "${it.data.size}바이트") }
+        } catch (e: Stopped) {
+            throw e
+        } catch (e: Exception) {
+            note("실패", url, e.message ?: "")
+            // Lists that can only be asked for once: the player already did.
+            seen(url)?.also { note("플레이어가 받은 목록 사용", url, "${it.data.size}바이트") } ?: throw e
+        }
+
+        private fun note(what: String, url: String, more: String) {
+            if (record.size < 60) record += "[브라우저] $what ${hostOf(url)}${pathOf(url)} ($more)"
+        }
+
+        override fun bytes(url: String, counted: AtomicLong?): ByteArray {
+            var last: Exception? = null
+            for (attempt in 0 until 3) {
+                if (stopped()) throw Stopped()
+                try {
+                    return b.get(url, stopped).data.also { counted?.addAndGet(it.size.toLong()) }
+                } catch (e: Stopped) {
+                    throw e
+                } catch (e: Exception) {
+                    last = e
+                    if (refused(e)) break
+                    Thread.sleep(700L * (attempt + 1))
+                }
+            }
+            throw last ?: IOException("download failed")
+        }
     }
 
     /** Headers the connection makes itself, or that are worked out anew for every address. */
@@ -194,7 +291,7 @@ object Direct {
             val code = c.responseCode
             if (uri != null) try { h.jar.put(uri, c.headerFields) } catch (_: Exception) {}
             if (record != null && record.size < 60) {
-                record += "$code ${hostOf(current)}${pathOf(current)} (Referer ${referer?.substringBefore('?') ?: "없음"}, 쿠키 ${cookies?.count { it == ';' }?.plus(1) ?: 0}개)"
+                record += "[앱] $code ${hostOf(current)}${pathOf(current)} (Referer ${referer?.substringBefore('?') ?: "없음"}, 쿠키 ${cookies?.count { it == ';' }?.plus(1) ?: 0}개)"
             }
             if (code in 300..399) {
                 val loc = c.getHeaderField("Location")
@@ -205,14 +302,12 @@ object Direct {
             }
             if (code !in 200..299) {
                 c.disconnect()
-                throw IOException("HTTP Error $code")
+                throw HttpError(code, hostOf(current))
             }
             return c
         }
         throw IOException("too many redirects")
     }
-
-    private fun bytes(url: String, h: Headers, stopped: () -> Boolean, counted: AtomicLong? = null): ByteArray = get(url, h, stopped, counted).data
 
     private fun get(url: String, h: Headers, stopped: () -> Boolean, counted: AtomicLong? = null, record: MutableList<String>? = null): Got {
         var last: Exception? = null
@@ -240,9 +335,9 @@ object Direct {
                 throw e
             } catch (e: Exception) {
                 last = e
-                // A refused playlist is asked for another way instead.
-                if (record != null && refused(e)) break
-                // 403/404 won't get better by asking again right away.
+                // Refused: there are other ways to ask, the same one again won't help.
+                if (refused(e)) break
+                // 404 won't get better by asking again right away.
                 if (e.message?.contains("HTTP Error 4") == true && attempt >= 1) break
                 Thread.sleep(800L * (attempt + 1))
             }
@@ -250,8 +345,7 @@ object Direct {
         throw last ?: IOException("download failed")
     }
 
-    private fun text(url: String, h: Headers, record: MutableList<String>?, stopped: () -> Boolean): String =
-        playlistOf(get(url, h, stopped, record = record ?: mutableListOf()), url) ?: throw IOException("not a stream playlist")
+    private fun text(url: String, net: Net): String = playlistOf(net.list(url), url) ?: throw IOException("not a stream playlist")
 
     /** One stream of pieces (the video, or its sound when that comes separately) and where its pieces are kept. */
     private class Track(val segments: List<Streams.Segment>, val parts: File, val joined: File, val jumps: Boolean) {
@@ -271,18 +365,18 @@ object Direct {
     }
 
     private fun hls(
-        ctx: Context, url: String, h: Headers, dir: File, name: String, record: MutableList<String>?,
+        ctx: Context, url: String, net: Net, dir: File, name: String, record: MutableList<String>?,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         var mediaUrl = url
-        var playlist = text(url, h, record, stopped)
+        var playlist = text(url, net)
         val best = Streams.best(Streams.parse(playlist, url).variants)
         if (best != null) {
             mediaUrl = best.url
-            playlist = text(mediaUrl, h, record, stopped)
+            playlist = text(mediaUrl, net)
         }
         val video = track(playlist, mediaUrl, dir, "parts")
-        val audio = best?.audio?.takeIf { it != mediaUrl }?.let { track(text(it, h, record, stopped), it, dir, "parts-audio") }
+        val audio = best?.audio?.takeIf { it != mediaUrl }?.let { track(text(it, net), it, dir, "parts-audio") }
         val tracks = listOfNotNull(video, audio)
         // Side by side, so the size estimate holds from the start.
         val pieces = tracks.flatMap { t -> t.segments.indices.map { t to it } }.sortedBy { it.second }
@@ -291,39 +385,45 @@ object Direct {
         val done = AtomicInteger(pieces.count { (t, i) -> t.ok(i).exists() })
         val got = AtomicLong(0)
         val started = System.currentTimeMillis()
+        val broken = java.util.concurrent.atomic.AtomicReference<Throwable>()
         val pool = Executors.newFixedThreadPool(6)
         val futures = mutableListOf<Future<*>>()
+        fun fail(e: Throwable): Nothing {
+            if (stopped()) throw Stopped()
+            record?.add("조각을 받다가 멈춤 (${done.get()}/${pieces.size}, ${hostOf(pieces[0].first.segments[0].url)}): ${e.message}")
+            throw e
+        }
         try {
             pieces.forEach { (t, i) ->
                 if (t.ok(i).exists()) return@forEach
                 val seg = t.segments[i]
                 futures += pool.submit {
-                    var data = bytes(seg.url, h, stopped, got)
-                    seg.key?.let { k ->
-                        val key = keys.getOrPut(k.uri ?: throw Unsupported("key without address")) { bytes(k.uri, h, stopped) }
-                        val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
-                        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(Streams.iv(k, seg.sequence)))
-                        data = c.doFinal(data)
+                    if (broken.get() != null) return@submit
+                    try {
+                        var data = net.bytes(seg.url, got)
+                        seg.key?.let { k ->
+                            val key = keys.getOrPut(k.uri ?: throw Unsupported("key without address")) { net.bytes(k.uri) }
+                            val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                            c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(Streams.iv(k, seg.sequence)))
+                            data = c.doFinal(data)
+                        }
+                        t.file(i).writeBytes(data)
+                        t.ok(i).createNewFile()
+                        done.incrementAndGet()
+                    } catch (e: Exception) {
+                        broken.compareAndSet(null, e)
                     }
-                    t.file(i).writeBytes(data)
-                    t.ok(i).createNewFile()
-                    done.incrementAndGet()
                 }
             }
             // Report progress while the pieces come in.
             while (futures.any { !it.isDone }) {
                 if (stopped()) throw Stopped()
+                // One piece that can't be had is enough: don't go through all the others first.
+                broken.get()?.let { fail(it) }
                 report(done.get(), pieces.size, got.get(), started, onProgress)
                 Thread.sleep(500)
             }
-            futures.forEach { f ->
-                try {
-                    f.get()
-                } catch (e: java.util.concurrent.ExecutionException) {
-                    record?.add("조각을 받다가 멈춤 (${done.get()}/${pieces.size}, ${hostOf(pieces[0].first.segments[0].url)}): ${e.cause?.message}")
-                    throw e.cause ?: e
-                }
-            }
+            broken.get()?.let { fail(it) }
         } finally {
             pool.shutdownNow()
         }
@@ -332,7 +432,7 @@ object Direct {
         // Put the pieces together (fMP4 streams start with their init piece), then make a real MP4 of it.
         tracks.forEach { t ->
             t.joined.outputStream().buffered(1 shl 20).use { out ->
-                t.map?.let { out.write(bytes(it, h, stopped)) }
+                t.map?.let { out.write(net.bytes(it)) }
                 t.segments.indices.forEach { i -> t.file(i).inputStream().use { it.copyTo(out, 1 shl 20) } }
             }
         }

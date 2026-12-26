@@ -366,7 +366,7 @@ class DownloadService : Service() {
         notifyProgress(force = true)
         // What was asked and answered, for the record (which address worked, or why none did).
         fun record(s: Direct.Source) = "[${s.via}] ${Direct.hostOf(s.url)}${Direct.pathOf(s.url)}\n" + synchronized(s.record) { s.record.joinToString("\n") }
-        val sources = urls.map { MediaRequests.source(it, job.referer, job.userAgent, job.mediaReferer) }
+        val sources = urls.map { MediaRequests.source(it, job.referer, job.userAgent, job.mediaReferer, applicationContext) }
         return try {
             val f = Direct.downloadFirst(
                 this, sources, File(work, "direct"), job.pageTitle ?: job.title ?: "video",
@@ -385,6 +385,9 @@ class DownloadService : Service() {
             Engine.Outcome(emptyList(), null, true, null, true)
         } catch (e: Exception) {
             Engine.Outcome(emptyList(), e.message ?: e.toString(), false, sources.joinToString("\n\n", transform = ::record), false)
+        } finally {
+            sources.forEach { it.browser?.close() }
+            sources.filter { it.browserHelped }.forEach { Store.browserHosts += it.refusedBy + Direct.hostOf(it.url) }
         }
     }
 

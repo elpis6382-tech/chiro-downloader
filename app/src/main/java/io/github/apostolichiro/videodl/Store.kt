@@ -193,6 +193,11 @@ object Store {
         get() = prefs.getInt("maxParallel", 3).coerceIn(1, 5)
         set(v) = prefs.edit().putInt("maxParallel", v.coerceIn(1, 5)).apply()
 
+    /** Servers that turn the app away but answer the browser. */
+    var browserHosts: Set<String>
+        get() = prefs.getStringSet("browserHosts", null)?.toSet() ?: emptySet()
+        set(v) = prefs.edit().putStringSet("browserHosts", v.toList().takeLast(100).toSet()).apply()
+
     /** When the clipboard content last looked at was copied (so the same link isn't offered twice). */
     var clipSeenAt: Long
         get() = prefs.getLong("clipSeenAt", 0L)

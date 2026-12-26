@@ -1,6 +1,7 @@
 package io.github.apostolichiro.videodl
 
 import io.github.apostolichiro.videodl.engine.Direct
+import io.github.apostolichiro.videodl.engine.LineMessage
 import io.github.apostolichiro.videodl.engine.PageData
 import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.Streams
@@ -101,5 +102,19 @@ class PageDataTest {
         assertEquals("a=1; b=3; c=4", Direct.mergeCookies("a=1; b=2", null, "b=3;c=4"))
         assertNull(Direct.mergeCookies(null, " "))
         assertEquals("/hls/A.m3u8", Direct.pathOf("https://site.tv/hls/A.m3u8?token=secret"))
+    }
+
+    @Test
+    fun readsWhatThePageFetchedForTheApp() {
+        val head = """{"id":7,"status":200,"url":"https://cdn.tv/가.ts"}""".toByteArray()
+        val body = byteArrayOf(0x47, 0, -1, 0x47)
+        val r = LineMessage.read(byteArrayOf(0, 0, 0, head.size.toByte()) + head + body)!!
+        assertEquals(7, r.id)
+        assertEquals(200, r.status)
+        assertEquals("https://cdn.tv/가.ts", r.url)
+        assertEquals(body.toList(), r.data.toList())
+        assertNull(LineMessage.read(byteArrayOf(0, 0)))
+        assertNull(LineMessage.read(byteArrayOf(127, 0, 0, 0, 1)))
+        assertNull(LineMessage.read("not from the hook".toByteArray()))
     }
 }

@@ -60,34 +60,74 @@ object PageStreams {
 
     /**
      * Runs in every page before its own scripts: reads along with the data the page fetches (the page gets its
-     * answers untouched, nothing is asked for twice) and notices players that start. Stays out of login and
-     * "are you human" frames.
+     * answers untouched, nothing is asked for twice) and notices players that start. When the app asks for an
+     * address ({id, url, credentials, headers, binary}), the page fetches it and answers as [LineMessage] says.
+     * Stays out of login and "are you human" frames.
      */
     const val HOOK = "(function(){" + FIND + """
   var out = window.vdStreams;
   if (!out || /(^|\.)(google\.com|gstatic\.com|recaptcha\.net|hcaptcha\.com|challenges\.cloudflare\.com)$/i.test(location.hostname)) return;
+  var me = Math.random().toString(36).slice(2) + Date.now().toString(36);
   function tell(what) {
     what.page = location.href;
+    what.me = me;
     try { out.postMessage(JSON.stringify(what)); } catch (e) {}
   }
-  function look(text, from) {
-    // A playlist only lists its own pieces.
-    if (typeof text !== 'string' || text.length > 4000000 || !/\.m3u8/i.test(text) || /^\s*#EXTM3U/.test(text)) return;
+  function whole(u) { try { return new URL(u, document.baseURI).href; } catch (e) { return ''; } }
+  function look(text, from, asked) {
+    if (typeof text !== 'string' || text.length > 4000000) return;
+    // A playlist only lists its own pieces: it goes to the app as it is, with where it came from.
+    if (/^\uFEFF?\s*#EXTM3U/.test(text)) return tell({playlist: text, from: from || '', asked: whole(asked || from)});
+    if (!/\.m3u8/i.test(text)) return;
     if (/^\uFEFF?\s*[\[{]/.test(text)) return tell({from: from || '', data: text});
     var list = [];
     find(text, document.baseURI, list);
     if (list.length) tell({loaded: [], written: list});
   }
+  tell({hello: 1});
   var get = window.fetch;
-  if (get) window.fetch = function() {
-    var answer = get.apply(this, arguments);
+  // The app asks this page to fetch something for it, like the page's own player does.
+  function reply(q, what, body) {
+    what.id = q.id;
+    var size = body ? body.byteLength : 0;
+    try {
+      if (q.binary) {
+        var head = new TextEncoder().encode(JSON.stringify(what)), all = new Uint8Array(4 + head.length + size);
+        new DataView(all.buffer).setUint32(0, head.length);
+        all.set(head, 4);
+        if (size) all.set(new Uint8Array(body), 4 + head.length);
+        out.postMessage(all.buffer);
+      } else {
+        var f = new FileReader();
+        f.onload = function() { what.data = size ? String(f.result).split(',')[1] : ''; out.postMessage(JSON.stringify({answer: what})); };
+        f.readAsDataURL(new Blob([body || '']));
+      }
+    } catch (e) {
+      if (body) reply(q, {status: 0, error: String(e)}, null);
+    }
+  }
+  if (get) out.onmessage = function(e) {
+    var q;
+    try { q = JSON.parse(e.data); } catch (x) { return; }
+    if (!q || !q.id || !q.url) return;
+    get.call(window, q.url, {credentials: q.credentials, headers: q.headers || {}}).then(function(r) {
+      return r.arrayBuffer().then(function(b) { reply(q, {status: r.status, url: r.url}, r.ok ? b : null); });
+    }).catch(function(x) { reply(q, {status: 0, error: String(x)}, null); });
+  };
+  if (get) window.fetch = function(what) {
+    var answer = get.apply(this, arguments), asked = what && what.url || String(what);
     answer.then(function(r) {
       try {
         var type = r.headers.get('content-type') || '', size = +r.headers.get('content-length') || 0;
-        if (/json|text|javascript/i.test(type) && !/event-stream|ndjson/i.test(type) && size < 5000000) r.clone().text().then(function(t) { look(t, r.url); }, function() {});
+        if ((/json|text|javascript|mpegurl/i.test(type) || /\.m3u8/i.test(asked)) && !/event-stream|ndjson/i.test(type) && size < 5000000) r.clone().text().then(function(t) { look(t, r.url, asked); }, function() {});
       } catch (e) {}
     }, function() {});
     return answer;
+  };
+  var addresses = new WeakMap(), open = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(method, address) {
+    try { addresses.set(this, String(address)); } catch (e) {}
+    return open.apply(this, arguments);
   };
   var send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function() {
@@ -95,7 +135,7 @@ object PageStreams {
       this.addEventListener('load', function() {
         try {
           var t = this.responseType;
-          if (t === '' || t === 'text') look(this.responseText, this.responseURL);
+          if (t === '' || t === 'text') look(this.responseText, this.responseURL, addresses.get(this));
           else if (t === 'json') look(JSON.stringify(this.response), this.responseURL);
         } catch (e) {}
       }, {once: true});

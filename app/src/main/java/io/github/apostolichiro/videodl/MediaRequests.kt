@@ -1,5 +1,6 @@
 package io.github.apostolichiro.videodl
 
+import android.content.Context
 import android.webkit.CookieManager
 import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Links
@@ -41,14 +42,30 @@ object MediaRequests {
         else Direct.newJar().also { if (page != null) jarOf = Triple(page, System.currentTimeMillis(), it) }
     }
 
+    private val lists = object : LinkedHashMap<String, Direct.Got>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Direct.Got>?) = size > 60
+    }
+
+    /** The page's player asked for [url] and got the list [text] from [from]. */
+    fun notePlaylist(url: String, from: String, text: String) {
+        synchronized(seen) { lists[Sniff.clean(url)] = Direct.Got(text.toByteArray(), from.ifEmpty { url }) }
+    }
+
+    /** What the page's player itself added to its request for [url], like a token. */
+    fun playerHeaders(url: String): Map<String, String> = synchronized(seen) { seen[Sniff.clean(url)]?.headers }?.filterKeys {
+        val n = it.lowercase()
+        n == "authorization" || (n.startsWith("x-") && n != "x-requested-with")
+    } ?: emptyMap()
+
     fun refererOf(url: String): String? = synchronized(seen) { seen[Sniff.clean(url)]?.referer }
 
     /**
      * How to ask for [url]: exactly like the browser did, and when that is refused, with the whole page address and
      * the page's own cookies, and at last without an Origin (a video tag, unlike a script, sends none).
-     * [referer]: what the browser sent, remembered with the download for after a restart.
+     * [referer]: what the browser sent, remembered with the download for after a restart. Servers that turn the app
+     * away are asked through the page's browser; with [app] the page may be opened again for that.
      */
-    fun source(url: String, page: String?, userAgent: String?, referer: String? = null): Direct.Source {
+    fun source(url: String, page: String?, userAgent: String?, referer: String? = null, app: Context? = null): Direct.Source {
         val s = synchronized(seen) { seen[Sniff.clean(url)] }
         val sent = s?.headers ?: emptyMap()
         val ref = s?.referer ?: referer ?: page
@@ -58,7 +75,11 @@ object MediaRequests {
         val like = Direct.Headers("브라우저와 같게", userAgent, ref, ::cookie, sent = sent, sentTo = url, wholeReferer = whole, jar = jar)
         val withPage = Direct.Headers("페이지 주소·쿠키로", userAgent, page ?: ref, { cookieWithPage(it, page) }, sent = sent, sentTo = url, wholeReferer = true, jar = jar)
         val noOrigin = Direct.Headers("Origin 없이", userAgent, ref, ::cookie, sent = sent, sentTo = url, wholeReferer = whole, sendOrigin = false, jar = jar)
-        return Direct.Source(url, listOf(like, withPage, noOrigin), (s?.via ?: Via.PLAYED).label)
+        return Direct.Source(
+            url, listOf(like, withPage, noOrigin), (s?.via ?: Via.PLAYED).label,
+            browser = BrowserLine.Line(app, page, url), browserFirst = Direct.hostOf(url) in Store.browserHosts,
+            seen = { u -> synchronized(seen) { lists[Sniff.clean(u)] } },
+        )
     }
 
     fun cookie(url: String): String? = try {

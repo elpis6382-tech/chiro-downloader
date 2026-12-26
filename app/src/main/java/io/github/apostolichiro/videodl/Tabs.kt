@@ -18,8 +18,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import io.github.apostolichiro.videodl.engine.AdBlock
 import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Instagram
@@ -210,7 +208,9 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
                 delay(wait)
                 if (Sniff.hasStream(found.value)) return@launch
                 val v = view ?: return@launch
-                v.evaluateJavascript(PageStreams.SCAN) { r -> if (view === v) onPageStreams(r, scan = true) }
+                v.evaluateJavascript(PageStreams.SCAN) { r ->
+                    if (view === v && r != null && r != "null") try { onPageStreams(org.json.JSONObject(r), scan = true) } catch (_: Exception) {}
+                }
             }
         }
     }
@@ -219,10 +219,8 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
      * Streams [PageStreams] found: in the page as it is now ([scan]), or in something it just fetched or played,
      * which on sites that build their pages from data is the only place the address ever shows up.
      */
-    internal fun onPageStreams(result: String?, scan: Boolean) {
+    internal fun onPageStreams(o: org.json.JSONObject, scan: Boolean) {
         try {
-            if (result == null || result == "null") return
-            val o = org.json.JSONObject(result)
             val page = o.getString("page")
             if (o.has("data")) {
                 val text = o.getString("data")
@@ -484,6 +482,7 @@ class Tabs(
     }
 
     internal fun release(v: WebView) {
+        BrowserLine.drop(v)
         (v.parent as? ViewGroup)?.removeView(v)
         v.stopLoading()
         v.destroy()
@@ -506,14 +505,7 @@ class Tabs(
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
         // Listens along with what pages fetch and play, from before their own scripts run (also inside frames).
-        try {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                WebViewCompat.addWebMessageListener(this, PageStreams.LISTENER, setOf("*")) { _, message, _, _, _ -> tab.onPageStreams(message.data, scan = false) }
-                WebViewCompat.addDocumentStartJavaScript(this, PageStreams.HOOK, setOf("*"))
-            }
-        } catch (_: Exception) {
-            // The browser works without it; streams are still seen when they play.
-        }
+        BrowserLine.attach(this) { tab.onPageStreams(it, scan = false) }
 
         // Which way the finger drags (pages often scroll inside their own boxes, so the WebView's own scroll
         // position can't tell): up hides the bar below, down brings it back. The touch still goes to the page.
@@ -579,6 +571,13 @@ class Tabs(
                 tab.onUrl(pageUrl)
                 tab.readMeta(1500)
                 tab.findStreams(1500)
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                // Without this the whole app would close with the page.
+                tabOf(view)?.showHome()
+                Store.notice.value = "페이지가 멈춰서 닫았어요. 다시 열어 주세요."
+                return true
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
