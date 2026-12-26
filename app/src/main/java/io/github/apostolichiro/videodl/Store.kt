@@ -6,6 +6,7 @@ import io.github.apostolichiro.videodl.engine.Preview
 import io.github.apostolichiro.videodl.engine.Quality
 import io.github.apostolichiro.videodl.engine.SearchEngine
 import io.github.apostolichiro.videodl.engine.Shortcut
+import io.github.apostolichiro.videodl.engine.Streams
 import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -98,6 +99,8 @@ data class SheetRequest(
     val found: List<String> = emptyList(),
     /** The same, still growing while the sheet is open (a stream that only turns up a moment later). */
     val live: StateFlow<List<String>>? = null,
+    /** Which of them is the page's own video, as far as that is known. */
+    val hints: StateFlow<Streams.Hints>? = null,
     /** A lookup the browser already started for this page. */
     val info: StateFlow<InfoState?>? = null,
     /** The page's own picture (og:image), shown until the lookup is done. */

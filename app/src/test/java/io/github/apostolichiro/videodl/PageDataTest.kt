@@ -1,0 +1,105 @@
+package io.github.apostolichiro.videodl
+
+import io.github.apostolichiro.videodl.engine.Direct
+import io.github.apostolichiro.videodl.engine.PageData
+import io.github.apostolichiro.videodl.engine.Sniff
+import io.github.apostolichiro.videodl.engine.Streams
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class PageDataTest {
+    private val page = "https://shorts.site.tv/?id=77"
+    private val api = PageData.shortsApi(page)!!
+
+    private fun entry(id: Int, name: String = "id") =
+        """{"$name":$id,"title":"영상 $id","items_serial":"https:\/\/cdn.tv\/$id\/items1.m3u8","video":{"play_addr":{"url_list":["https:\/\/cdn.tv\/$id\/items1.m3u8"]},"cover":"https://cdn.tv/$id.jpg"}}"""
+
+    @Test
+    fun knowsTheRequestBehindAShortPage() {
+        assertEquals("https://shorts.site.tv/__api/?_Action=short&_Method=collection&page=1&limit=10&id=77&ids=77&media_sdk=1&ads=1", api)
+        assertEquals("https://shorts.site.tv/__api/?_Action=short&_Method=collection&page=1&limit=10&id=7&ids=7,8&media_sdk=1&ads=1", PageData.shortsApi("https://shorts.site.tv/?ids=7,8&id=7#x"))
+        assertNull(PageData.shortsApi("https://shorts.site.tv/"))
+        assertNull(PageData.shortsApi("https://shorts.site.tv/about?id=7"))
+        assertNull(PageData.shortsApi("https://site.tv/?_Action=items&items_id=7"))
+    }
+
+    @Test
+    fun findsThePagesOwnVideoInAList() {
+        val list = "{\"code\":200,\"data\":[" + listOf(75, 76, 77, 78, 79, 80, 81).joinToString(",") { entry(it) } + "]}"
+        val f = PageData.streams(list, page, api)
+        assertEquals(listOf("https://cdn.tv/77/items1.m3u8"), f.own)
+        assertEquals(emptyList<String>(), f.others)
+        // The site's own answer for the next videos: nothing about this page.
+        val next = "[" + (90..99).joinToString(",") { entry(it) } + "]"
+        val g = PageData.streams(next, page, "https://shorts.site.tv/__api/?page=2&id=90")
+        assertEquals(emptyList<String>(), g.own)
+        assertEquals(10, g.others.size)
+    }
+
+    @Test
+    fun theFirstEntryIsTheOneAskedFor() {
+        val f = PageData.streams("{\"id\":\"77\",\"list\":[" + (1..6).joinToString(",") { entry(it, "no_name") } + "]}", page, api)
+        assertEquals(listOf("https://cdn.tv/1/items1.m3u8"), f.own)
+    }
+
+    @Test
+    fun readsIdsWrittenAsTextAndIgnoresOtherAnswers() {
+        val p = "https://site.tv/?_Action=items&items_id=38662"
+        val f = PageData.streams("""{"items":[{"items_id":"38661","u":"/hls/AAAAAAAAAAAAAAAA.m3u8"},{"items_id":"38662","u":"/hls/BBBBBBBBBBBBBBBB.m3u8"}]}""", p, "https://site.tv/api")
+        assertEquals(listOf("https://site.tv/hls/BBBBBBBBBBBBBBBB.m3u8"), f.own)
+        assertEquals(0, PageData.streams("<html>.m3u8</html>", p, null).others.size)
+        assertEquals(0, PageData.streams("""{"player":"https://site.tv/player.shtml?f=.m3u8?"}""", p, null).others.size)
+    }
+
+    @Test
+    fun theOwnVideoCountsNextToOnesLoadedAhead() {
+        val own = "https://cdn.tv/77/items1.m3u8"
+        val next = "https://cdn.tv/78/items1.m3u8"
+        val found = Sniff.merge(listOf(next), emptyList(), listOf(own))
+        assertEquals(listOf(own, next), found)
+        fun media(s: Double) = "#EXTM3U\n#EXTINF:$s,\na.ts"
+        val pages = mapOf(own to media(14.0), next to media(41.0))
+        fun best(h: Streams.Hints) = Streams.rank(found, h) { pages[it] }.map { it.url }
+        // The next video, loaded ahead, is longer: it still isn't the page's.
+        assertEquals(listOf(own), best(Streams.Hints(setOf(own))))
+        assertEquals(listOf(own), best(Streams.Hints(setOf(own), seconds = 14.02)))
+        // Swiped on without the address changing.
+        assertEquals(listOf(next), best(Streams.Hints(setOf(own), seconds = 41.0)))
+        // Refused while looking: still the page's own first.
+        assertEquals(own, Streams.rank(found, Streams.Hints(setOf(own))) { null }.first().url)
+    }
+
+    @Test
+    fun aLongVideoIsNotReplacedByTheAdBeforeIt() {
+        fun media(s: Int) = "#EXTM3U\n#EXTINF:$s,\na.ts"
+        val pages = mapOf("https://c/ad1.m3u8" to media(15), "https://c/film.m3u8" to media(1500), "https://site.tv/hls/A.m3u8" to media(1500), "https://site.tv/hls/B.m3u8" to media(90))
+        val r = Streams.rank(listOf("https://c/ad1.m3u8", "https://c/film.m3u8"), Streams.Hints(seconds = 15.0, spare = listOf("https://site.tv/hls/A.m3u8", "https://site.tv/hls/B.m3u8"))) { pages[it] }
+        assertEquals(listOf("https://c/film.m3u8", "https://site.tv/hls/A.m3u8"), r.map { it.url })
+    }
+
+    @Test
+    fun aListReachedThroughARedirectNamesItsPiecesFromThere() {
+        val t = Streams.absolute(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k.bin\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"/s/a.m3u8\"\n#EXTINF:2,\nseg1.ts?x=1\nhttps://o.tv/2.ts\n",
+            "https://cdn.tv/v/9/index.m3u8?sig=1",
+        )
+        assertEquals(
+            listOf("#EXTM3U", "#EXT-X-KEY:METHOD=AES-128,URI=\"https://cdn.tv/v/9/k.bin\"", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"https://cdn.tv/s/a.m3u8\"", "#EXTINF:2,", "https://cdn.tv/v/9/seg1.ts?x=1", "https://o.tv/2.ts", ""),
+            t.lines(),
+        )
+    }
+
+    @Test
+    fun refererAndCookiesLikeABrowser() {
+        val h = Direct.Headers("x", "UA", "https://site.tv/?items_id=1", { null })
+        assertEquals("https://site.tv/?items_id=1", h.refererFor("https://site.tv/hls/A.m3u8"))
+        assertEquals("https://site.tv/", h.refererFor("https://cdn.tv/a.ts"))
+        assertEquals("https://site.tv/", h.refererFor("https://site.tv.cdn.net/a.ts"))
+        assertNull(h.refererFor("http://cdn.tv/a.ts"))
+        assertEquals("https://site.tv/?items_id=1", Direct.Headers("x", "UA", "https://site.tv/?items_id=1", { null }, wholeReferer = true).refererFor("https://cdn.tv/a.ts"))
+        assertEquals("a=1; b=3; c=4", Direct.mergeCookies("a=1; b=2", null, "b=3;c=4"))
+        assertNull(Direct.mergeCookies(null, " "))
+        assertEquals("/hls/A.m3u8", Direct.pathOf("https://site.tv/hls/A.m3u8?token=secret"))
+    }
+}

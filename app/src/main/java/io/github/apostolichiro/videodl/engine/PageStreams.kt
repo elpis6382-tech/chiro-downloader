@@ -2,7 +2,8 @@ package io.github.apostolichiro.videodl.engine
 
 /**
  * The scripts that find .m3u8 addresses inside a web page. Both report {page, loaded, written}: what a player
- * loaded, and what is only written somewhere (the HTML, or data the page fetched).
+ * loaded, and what is only written somewhere. [HOOK] also reports {page, from, data} for data (JSON) with such
+ * addresses in it, which [PageData] reads, and {seconds}, how long the video is that just started.
  */
 object PageStreams {
     /** The name [HOOK] sends its messages to. */
@@ -65,15 +66,17 @@ object PageStreams {
     const val HOOK = "(function(){" + FIND + """
   var out = window.vdStreams;
   if (!out || /(^|\.)(google\.com|gstatic\.com|recaptcha\.net|hcaptcha\.com|challenges\.cloudflare\.com)$/i.test(location.hostname)) return;
-  function tell(loaded, written) {
-    if (loaded.length || written.length) try { out.postMessage(JSON.stringify({page: location.href, loaded: loaded, written: written})); } catch (e) {}
+  function tell(what) {
+    what.page = location.href;
+    try { out.postMessage(JSON.stringify(what)); } catch (e) {}
   }
-  function look(text) {
+  function look(text, from) {
     // A playlist only lists its own pieces.
-    if (typeof text !== 'string' || text.length > 5000000 || /^\s*#EXTM3U/.test(text)) return;
+    if (typeof text !== 'string' || text.length > 4000000 || !/\.m3u8/i.test(text) || /^\s*#EXTM3U/.test(text)) return;
+    if (/^\uFEFF?\s*[\[{]/.test(text)) return tell({from: from || '', data: text});
     var list = [];
     find(text, document.baseURI, list);
-    tell([], list);
+    if (list.length) tell({loaded: [], written: list});
   }
   var get = window.fetch;
   if (get) window.fetch = function() {
@@ -81,7 +84,7 @@ object PageStreams {
     answer.then(function(r) {
       try {
         var type = r.headers.get('content-type') || '', size = +r.headers.get('content-length') || 0;
-        if (/json|text|javascript/i.test(type) && !/event-stream|ndjson/i.test(type) && size < 5000000) r.clone().text().then(look, function() {});
+        if (/json|text|javascript/i.test(type) && !/event-stream|ndjson/i.test(type) && size < 5000000) r.clone().text().then(function(t) { look(t, r.url); }, function() {});
       } catch (e) {}
     }, function() {});
     return answer;
@@ -92,17 +95,17 @@ object PageStreams {
       this.addEventListener('load', function() {
         try {
           var t = this.responseType;
-          if (t === '' || t === 'text') look(this.responseText);
-          else if (t === 'json') look(JSON.stringify(this.response));
+          if (t === '' || t === 'text') look(this.responseText, this.responseURL);
+          else if (t === 'json') look(JSON.stringify(this.response), this.responseURL);
         } catch (e) {}
       }, {once: true});
     } catch (e) {}
     return send.apply(this, arguments);
   };
   document.addEventListener('playing', function(e) {
-    var s = e.target && e.target.currentSrc, list = [];
+    var m = e.target, s = m && m.currentSrc, list = [];
     if (s && /\.m3u8/i.test(s)) add(list, s, document.baseURI);
-    tell(list, []);
+    tell({loaded: list, written: [], seconds: m && m.tagName === 'VIDEO' && isFinite(m.duration) ? m.duration : 0});
   }, true);
 })()"""
 }

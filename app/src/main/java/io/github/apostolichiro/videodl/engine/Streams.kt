@@ -61,6 +61,18 @@ object Streams {
         ref
     }
 
+    /** [text] with every address in it written out whole, as seen from [base]. */
+    fun absolute(text: String, base: String): String = text.lines().joinToString("\n") { line ->
+        val l = line.trim()
+        when {
+            l.isEmpty() -> l
+            l.startsWith("#") -> uriAttr.replace(l) { "URI=\"" + resolve(base, it.groupValues[1]) + "\"" }
+            else -> resolve(base, l)
+        }
+    }
+
+    private val uriAttr = Regex("""(?<![A-Z-])URI="([^"]*)"""")
+
     /** How one segment is encrypted (AES-128 with the key at [uri]), if it is. */
     data class Key(val method: String, val uri: String?, val iv: String?)
 
@@ -128,17 +140,26 @@ object Streams {
      * wins, so the best quality is downloaded and not the one that happened to play.
      * [get] fetches a playlist's text (null when it can't be read). Falls back to the first stream.
      */
-    fun pick(streams: List<String>, get: (String) -> String?): Pick? = rank(streams, get).firstOrNull()
+    fun pick(streams: List<String>, get: (String) -> String?): Pick? = rank(streams, get = get).firstOrNull()
+
+    /**
+     * What a page's streams are to it. [own]: known to be the page's own video, by its id. [seconds]: how long the
+     * video is that started last. [spare]: also written in the page, for when the others are refused.
+     */
+    data class Hints(val own: Set<String> = emptySet(), val seconds: Double? = null, val spare: List<String> = emptyList())
 
     /**
      * [pick]'s choice first, then what may stand in for it: streams just as long (the same video's other
-     * addresses) or whose length can't be read. Shorter ones are other videos and are left out.
+     * addresses) or whose length can't be read. Others are different videos and are left out.
+     * Pages with short videos load the next ones ahead, so there the longest says nothing: with [hints] it is the
+     * one on screen, or the page's own.
      */
-    fun rank(streams: List<String>, get: (String) -> String?): List<Pick> {
+    fun rank(streams: List<String>, hints: Hints = Hints(), get: (String) -> String?): List<Pick> {
         if (streams.isEmpty()) return emptyList()
         // Newest first; the list of qualities is loaded before anything it lists, so the oldest are looked at too.
         val lists = mutableSetOf<String>()
-        val measured = (streams.take(6) + streams.filter { Sniff.kind(it) == 2 }.takeLast(2)).distinct().map { s ->
+        val spare = hints.spare.filterNot { it in streams }
+        val measured = (streams.take(6) + streams.filter { Sniff.kind(it) == 2 }.takeLast(2) + spare.take(4)).distinct().map { s ->
             if (Sniff.kind(s) != 2) return@map Pick(s, null, null)
             val text = get(s) ?: return@map Pick(s, null, null)
             val p = parse(text, s)
@@ -148,13 +169,27 @@ object Streams {
             val inner = get(v.url)?.let { parse(it, v.url) }
             Pick(s, inner?.seconds, v.height)
         }
-        val real = measured.filterNot { looksLikeExtra(it.url) }.ifEmpty { measured }
-        val longest = real.maxOfOrNull { it.seconds ?: 0.0 } ?: 0.0
-        val same = real.filter { it.seconds != null && it.seconds >= longest - SAME_LENGTH }
-            .sortedWith(compareByDescending<Pick> { it.height ?: 0 }.thenByDescending { it.url in lists })
-        if (same.isEmpty()) return real
-        return same + real.filter { it.seconds == null && Sniff.kind(it.url) == 2 }
+        val main = measured.filterNot { it.url in spare }
+        val real = main.filterNot { looksLikeExtra(it.url) }.ifEmpty { main }
+        fun List<Pick>.near(t: Double, by: Double) = filter { it.seconds != null && kotlin.math.abs(it.seconds - t) <= by }
+        val own = real.filter { it.url in hints.own }
+        val onScreen = if (real.all { (it.seconds ?: 0.0) <= SHORT }) hints.seconds?.let { real.near(it, 0.5) }.orEmpty() else emptyList()
+        // Someone who went on to the next short video on the same page wants that one, not the page's first.
+        val lead = if (own.isNotEmpty() && (onScreen.isEmpty() || onScreen.any { it in own })) own else onScreen.ifEmpty { real }
+        val length = lead.maxOfOrNull { it.seconds ?: 0.0 } ?: 0.0
+        val spares = measured.filter { it.url in spare && !looksLikeExtra(it.url) }
+            .filter { it.seconds == null || length == 0.0 || kotlin.math.abs(it.seconds - length) <= SAME_LENGTH }
+        if (length == 0.0) return lead + spares
+        // Many short videos are equally long by chance: there only what is known to be this one counts.
+        val pool = if (length <= SHORT && lead !== real) lead else real
+        return (
+            pool.near(length, SAME_LENGTH).sortedWith(compareByDescending<Pick> { it.height ?: 0 }.thenByDescending { it.url in lists }) +
+                pool.filter { it.seconds == null && Sniff.kind(it.url) == 2 } + spares
+            ).distinct()
     }
+
+    /** Up to this long (seconds) a page's videos count as short ones. */
+    private const val SHORT = 300.0
 
     /** Qualities of one video can differ this much in length (seconds). */
     private const val SAME_LENGTH = 3.0

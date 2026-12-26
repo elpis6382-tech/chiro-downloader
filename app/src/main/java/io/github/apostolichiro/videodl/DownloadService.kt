@@ -162,6 +162,7 @@ class DownloadService : Service() {
             // refuse yt-dlp's requests); yt-dlp is the backup. Everything else goes to yt-dlp first.
             val directTried = mutableSetOf<String>()
             var directError: String? = null
+            var directRecord: String? = null
             var outcome = Engine.Outcome(emptyList(), "not started", false, null, false)
             // Instagram posts with photos: yt-dlp only does videos, so the post is read and fetched here.
             val instagram = job.origin != Origin.STREAM && job.origin != Origin.SITE && Instagram.shortcode(job.url) != null
@@ -182,6 +183,7 @@ class DownloadService : Service() {
                 directTried += streams
                 outcome = runDirect(job, streams, work)
                 directError = outcome.error
+                directRecord = outcome.log
             }
             var attempts = 0
             if (outcome.files.isEmpty() && !outcome.cancelled && !isCancelled(id)) {
@@ -257,7 +259,7 @@ class DownloadService : Service() {
             if (outcome.files.isEmpty()) {
                 // For a stream the browser played, why that failed says more than what yt-dlp made of it afterwards.
                 val direct = directError
-                if (direct != null) fail(id, Errors.korean(direct), "direct: $direct\n\n" + (outcome.log ?: "").takeLast(6000))
+                if (direct != null) fail(id, Errors.korean(direct), (directRecord ?: "").take(4000) + "\n\n" + (outcome.log ?: "").takeLast(4000))
                 else fail(id, Errors.korean(outcome.error), outcome.log?.takeLast(6000))
                 return
             }
@@ -332,7 +334,7 @@ class DownloadService : Service() {
         val title = post.title ?: "인스타그램 게시물"
         Store.update(id) { it.copy(status = Status.DOWNLOADING, title = it.title ?: title, thumbnail = it.thumbnail ?: post.cover, step = null, progress = 0f) }
         notifyProgress(force = true)
-        val headers = Direct.Headers(job.userAgent, "https://www.instagram.com/", null, MediaRequests::cookie)
+        val headers = Direct.Headers("인스타그램", job.userAgent, "https://www.instagram.com/", MediaRequests::cookie, wholeReferer = true, sendOrigin = false)
         val files = mutableListOf<File>()
         return try {
             post.items.forEachIndexed { i, item ->
@@ -362,6 +364,8 @@ class DownloadService : Service() {
         val id = job.id
         Store.update(id) { it.copy(status = Status.DOWNLOADING, step = null, progress = null, speed = null, etaSec = null) }
         notifyProgress(force = true)
+        // What was asked and answered, for the record (which address worked, or why none did).
+        fun record(s: Direct.Source) = "[${s.via}] ${Direct.hostOf(s.url)}${Direct.pathOf(s.url)}\n" + synchronized(s.record) { s.record.joinToString("\n") }
         val sources = urls.map { MediaRequests.source(it, job.referer, job.userAgent, job.mediaReferer) }
         return try {
             val f = Direct.downloadFirst(
@@ -376,11 +380,11 @@ class DownloadService : Service() {
                 }
                 notifyProgress()
             }
-            Engine.Outcome(listOf(f), null, false, null, true)
+            Engine.Outcome(listOf(f), null, false, sources.filter { it.record.isNotEmpty() }.joinToString("\n\n", transform = ::record), true)
         } catch (e: Direct.Stopped) {
             Engine.Outcome(emptyList(), null, true, null, true)
         } catch (e: Exception) {
-            Engine.Outcome(emptyList(), e.message ?: e.toString(), false, "direct: $e", false)
+            Engine.Outcome(emptyList(), e.message ?: e.toString(), false, sources.joinToString("\n\n", transform = ::record), false)
         }
     }
 

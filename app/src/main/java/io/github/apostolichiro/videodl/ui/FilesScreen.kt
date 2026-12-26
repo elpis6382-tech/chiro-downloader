@@ -187,6 +187,9 @@ private fun FileRow(job: Job, file: SavedFile, app: AppActions) {
                     DropdownMenuItem(text = { Text("다른 앱으로 열기") }, onClick = { menu = false; app.openWith(file) })
                     DropdownMenuItem(text = { Text("이름 바꾸기") }, onClick = { menu = false; renaming = true })
                 }
+                job.detail?.let { d ->
+                    DropdownMenuItem(text = { Text("받은 기록 복사") }, onClick = { menu = false; app.copy(job.url.substringBefore('?') + "\n\n" + d) })
+                }
                 if (job.url.startsWith("http")) {
                     DropdownMenuItem(text = { Text("원래 페이지 열기") }, onClick = { menu = false; app.openPage(job.referer ?: job.url) })
                 }

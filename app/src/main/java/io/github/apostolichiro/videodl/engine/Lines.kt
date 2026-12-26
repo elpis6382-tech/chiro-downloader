@@ -251,15 +251,16 @@ object Sniff {
     /**
      * What a page has to download: what it was seen loading ([played]). For as long as no stream was, also the
      * streams [written] in it or in the data it fetched (in that order). A page that lists many of them doesn't
-     * say which one is its own, so those are left out.
+     * say which one is its own, so those are left out. Streams known to be its [own] always count, and come first.
      */
-    fun merge(played: List<String>, written: List<String>): List<String> {
+    fun merge(played: List<String>, written: List<String>, own: List<String> = emptyList()): List<String> {
+        if (own.isNotEmpty()) return (own + played).distinct()
         val streams = written.filter { kind(it) == 2 }.map(::clean).distinct()
         if (hasStream(played) || streams.size > MAX_WRITTEN) return played
         return streams.asReversed().fold(played) { list, u -> add(list, u) }
     }
 
-    private const val MAX_WRITTEN = 4
+    const val MAX_WRITTEN = 4
 }
 
 /** yt-dlp's English errors turned into something a person can act on. */

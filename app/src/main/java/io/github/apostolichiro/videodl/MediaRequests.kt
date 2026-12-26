@@ -2,6 +2,7 @@ package io.github.apostolichiro.videodl
 
 import android.webkit.CookieManager
 import io.github.apostolichiro.videodl.engine.Direct
+import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Sniff
 
 /**
@@ -9,54 +10,67 @@ import io.github.apostolichiro.videodl.engine.Sniff
  * sit in a frame from another site, and the video's server wants to see that frame as the Referer, not the page.
  */
 object MediaRequests {
-    private class Seen(val referer: String?, val userAgent: String?, val extra: Map<String, String>)
+    /** Where an address came from, for the record shown when a download fails. */
+    enum class Via(val label: String) { PLAYED("브라우저가 재생한 주소"), PAGE("페이지에서 찾은 주소"), API("앱이 사이트 목록에서 받아 온 주소") }
+
+    private class Seen(val referer: String?, val headers: Map<String, String>, val via: Via)
 
     private val seen = object : LinkedHashMap<String, Seen>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Seen>?) = size > 300
     }
 
-    /** The browser asked for [url] with [headers]. */
+    /** The browser asked for [url] with [headers]. Kept in memory only: they can hold a login token. */
     fun note(url: String, headers: Map<String, String>) {
-        fun of(name: String) = headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value?.ifBlank { null }
-        // What the page's own player adds, like a token. Kept in memory only.
-        val extra = headers.filterKeys { k ->
-            val n = k.lowercase()
-            n == "authorization" || (n.startsWith("x-") && n != "x-requested-with")
-        }
-        synchronized(seen) { seen[Sniff.clean(url)] = Seen(of("Referer"), of("User-Agent"), extra) }
+        val referer = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value?.ifBlank { null }
+        synchronized(seen) { seen[Sniff.clean(url)] = Seen(referer, headers.toMap(), Via.PLAYED) }
     }
 
-    /** [url] was found in a page or frame at [page], without seeing the request itself. */
-    fun noteFoundIn(url: String, page: String) {
+    /** [url] was found in (or for) the page or frame at [page], without seeing the browser ask for it. */
+    fun noteFoundIn(url: String, page: String, via: Via = Via.PAGE) {
         if (!page.startsWith("http")) return
         val key = Sniff.clean(url)
-        synchronized(seen) { if (key !in seen) seen[key] = Seen(page.substringBefore('#'), null, emptyMap()) }
+        synchronized(seen) { if (key !in seen) seen[key] = Seen(page.substringBefore('#'), emptyMap(), via) }
+    }
+
+    /** The cookies handed out while looking at a page's streams are still there when one is downloaded a moment later. */
+    private var jarOf = Triple("", 0L, Direct.newJar())
+
+    private fun jarFor(page: String?): java.net.CookieManager = synchronized(seen) {
+        val (of, at, jar) = jarOf
+        if (page != null && page == of && System.currentTimeMillis() - at < 10 * 60_000L) jar
+        else Direct.newJar().also { if (page != null) jarOf = Triple(page, System.currentTimeMillis(), it) }
     }
 
     fun refererOf(url: String): String? = synchronized(seen) { seen[Sniff.clean(url)]?.referer }
 
     /**
-     * How to ask for [url]: first exactly like the browser did, then (when that is refused) as a request from the
-     * page itself. [referer]: what the browser sent, remembered with the download for after a restart.
+     * How to ask for [url]: exactly like the browser did, and when that is refused, with the whole page address and
+     * the page's own cookies, and at last without an Origin (a video tag, unlike a script, sends none).
+     * [referer]: what the browser sent, remembered with the download for after a restart.
      */
     fun source(url: String, page: String?, userAgent: String?, referer: String? = null): Direct.Source {
         val s = synchronized(seen) { seen[Sniff.clean(url)] }
-        fun headers(ref: String?) = Direct.Headers(
-            userAgent = s?.userAgent ?: userAgent, referer = ref, origin = ref?.let(::originOf), cookie = ::cookie,
-            extra = s?.extra ?: emptyMap(), extraHost = hostOf(url),
-        )
-        return Direct.Source(url, listOf(s?.referer ?: referer ?: page, page).distinct().map(::headers))
+        val sent = s?.headers ?: emptyMap()
+        val ref = s?.referer ?: referer ?: page
+        // Pages can ask the browser to tell other sites their whole address; normally those only get the site's name.
+        val whole = sent.isNotEmpty() && s?.referer != null && Direct.originOf(s.referer) != Direct.originOf(url) && Direct.pathOf(s.referer).length > 1
+        val jar = jarFor(page)
+        val like = Direct.Headers("브라우저와 같게", userAgent, ref, ::cookie, sent = sent, sentTo = url, wholeReferer = whole, jar = jar)
+        val withPage = Direct.Headers("페이지 주소·쿠키로", userAgent, page ?: ref, { cookieWithPage(it, page) }, sent = sent, sentTo = url, wholeReferer = true, jar = jar)
+        val noOrigin = Direct.Headers("Origin 없이", userAgent, ref, ::cookie, sent = sent, sentTo = url, wholeReferer = whole, sendOrigin = false, jar = jar)
+        return Direct.Source(url, listOf(like, withPage, noOrigin), (s?.via ?: Via.PLAYED).label)
     }
-
-    private val origin = Regex("""^https?://[^/?#]+""", RegexOption.IGNORE_CASE)
-
-    fun originOf(url: String): String? = origin.find(url)?.value
-
-    private fun hostOf(url: String): String? = originOf(url)?.substringAfter("://")?.substringBefore(':')
 
     fun cookie(url: String): String? = try {
         CookieManager.getInstance().getCookie(url)
     } catch (_: Exception) {
         null
+    }
+
+    /** Also the page's cookies, for another server of the same site. Never for other companies' servers. */
+    private fun cookieWithPage(url: String, page: String?): String? {
+        val own = cookie(url)
+        if (page == null || Links.baseDomain(Direct.hostOf(url)) != Links.baseDomain(Direct.hostOf(page))) return own
+        return Direct.mergeCookies(cookie(page), own)
     }
 }

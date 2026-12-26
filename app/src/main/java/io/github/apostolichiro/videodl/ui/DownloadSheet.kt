@@ -99,16 +99,18 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     // What the browser found on the page, also when it only turns up while the sheet is open.
     var found by remember(req) { mutableStateOf(req.found) }
     LaunchedEffect(req) { req.live?.collect { if (it.isNotEmpty()) found = it } }
+    var hints by remember(req) { mutableStateOf(req.hints?.value ?: Streams.Hints()) }
+    LaunchedEffect(req) { req.hints?.collect { hints = it } }
     // An ordinary page whose video the browser caught: that stream is downloaded, asked for like the browser did,
     // and yt-dlp is only the backup (sites it knows, like Instagram, still go to it first: their played streams
     // are often picture-only pieces).
     val ordinary = req.origin == Origin.BROWSER && !Web.isVideoPage(req.url)
     val streamNow = ordinary && (Sniff.hasStream(found) || (preview == null && found.isNotEmpty()))
-    // Of the videos the page played, the one that is the page's own (the longest; not an ad or a preview), best first.
+    // Of the videos the page played, the one that is the page's own (the one its address names or the longest; not an ad or a preview), best first.
     suspend fun choose(): List<Streams.Pick> = withContext(Dispatchers.IO) {
-        Streams.rank(found) { u -> Direct.playlist(MediaRequests.source(u, req.url, req.userAgent)) }
+        Streams.rank(found, hints) { u -> Direct.playlist(MediaRequests.source(u, req.url, req.userAgent)) }
     }
-    val ranked by produceState<List<Streams.Pick>?>(null, found) {
+    val ranked by produceState<List<Streams.Pick>?>(null, found, hints) {
         value = null
         if (found.isNotEmpty()) value = choose()
     }

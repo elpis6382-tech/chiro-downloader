@@ -21,17 +21,22 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.github.apostolichiro.videodl.engine.AdBlock
+import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Instagram
 import io.github.apostolichiro.videodl.engine.Links
+import io.github.apostolichiro.videodl.engine.PageData
 import io.github.apostolichiro.videodl.engine.PageStreams
 import io.github.apostolichiro.videodl.engine.Sniff
+import io.github.apostolichiro.videodl.engine.Streams
 import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 
 /** Full-screen video from a web page (the player's own full-screen button). */
@@ -69,6 +74,15 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     /** What [found] is made of: what the page was seen loading (newest first), and streams only written in it. */
     private var played: List<String> = emptyList()
     private var written: List<String> = emptyList()
+    /** The streams of the very video the page is about (its id is in the page's address). */
+    private var own: List<String> = emptyList()
+    /** How long the video is that started last. */
+    private var seconds: Double? = null
+    /** What else is known about [found], to pick the right one. */
+    val hints = MutableStateFlow(Streams.Hints())
+    /** Goes up with every page, to tell answers that come too late. */
+    @Volatile private var pageNo = 0
+    private var shortsApi: Job? = null
     /** The streams of the page before, on sites that change pages without reloading: they aren't this page's. */
     private var previous: Set<String> = emptySet()
     private val streamLock = Any()
@@ -152,9 +166,22 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     }
 
     private fun forgetStreams() {
+        pageNo++
+        shortsApi?.cancel()
+        shortsApi = null
         played = emptyList()
         written = emptyList()
-        found.value = emptyList()
+        own = emptyList()
+        seconds = null
+        show()
+    }
+
+    /** Called with [streamLock]. */
+    private fun show() {
+        val here = Direct.hostOf(url.value)
+        val spare = if (own.isEmpty() && written.size <= Sniff.MAX_WRITTEN) written.filter { it !in played && Direct.hostOf(it) == here } else emptyList()
+        hints.value = Streams.Hints(own.toSet(), seconds, spare)
+        found.value = Sniff.merge(played, written, own)
     }
 
     /** The page asked for [u] with [headers] (called from the WebView's own threads). */
@@ -166,7 +193,7 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
 
     private fun onPlayed(u: String) = synchronized(streamLock) {
         played = Sniff.add(played, u)
-        found.value = Sniff.merge(played, written)
+        show()
     }
 
     /**
@@ -177,6 +204,7 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     internal fun findStreams(firstDelayMs: Long = 0) {
         streamScan?.cancel()
         if (isHome || Web.isVideoSite(url.value)) return
+        askShortsApi()
         streamScan = owner.scope.launch {
             for (wait in longArrayOf(firstDelayMs, 2_000, 3_000, 5_000, 10_000, 20_000)) {
                 delay(wait)
@@ -196,23 +224,70 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
             if (result == null || result == "null") return
             val o = org.json.JSONObject(result)
             val page = o.getString("page")
+            if (o.has("data")) {
+                val text = o.getString("data")
+                val from = o.optString("from")
+                owner.scope.launch { takeData(text, page, from, MediaRequests.Via.PAGE) }
+                return
+            }
             // The answer of a page that was left in the meantime.
             if (scan && Links.normalize(page) != Links.normalize(url.value)) return
             fun list(name: String): List<String> {
                 val a = o.getJSONArray(name)
-                return (0 until a.length()).map { a.getString(it) }.filter {
-                    Sniff.kind(it) == 2 && !(scan && Sniff.clean(it) in previous) && !AdBlock.blocks(android.net.Uri.parse(it).host ?: "")
-                }
+                return usable((0 until a.length()).map { a.getString(it) }).filterNot { scan && Sniff.clean(it) in previous }
             }
             val loaded = list("loaded")
             val inPage = if (Web.isVideoSite(url.value)) emptyList() else list("written")
             (loaded + inPage).forEach { MediaRequests.noteFoundIn(it, page) }
-            loaded.forEach { onPlayed(it) }
-            if (inPage.isNotEmpty()) synchronized(streamLock) {
+            synchronized(streamLock) {
+                loaded.forEach { played = Sniff.add(played, it) }
                 written = (written + inPage.map(Sniff::clean)).distinct().take(24)
-                found.value = Sniff.merge(played, written)
+                o.optDouble("seconds", 0.0).takeIf { it > 0 }?.let { seconds = it }
+                show()
             }
         } catch (_: Exception) {
+        }
+    }
+
+    private fun usable(urls: List<String>) =
+        urls.filter { Sniff.kind(it) == 2 && !AdBlock.blocks(android.net.Uri.parse(it).host ?: "") }
+
+    /** Streams in the data [text] that [from] answered to the page or frame at [page]. False when it has none for this page. */
+    private suspend fun takeData(text: String, page: String, from: String, via: MediaRequests.Via): Boolean {
+        val no = pageNo
+        val here = url.value
+        if (isHome || Web.isVideoSite(here)) return false
+        val data = withContext(Dispatchers.Default) { PageData.streams(text, page, from, here) }
+        val mine = usable(data.own).map(Sniff::clean)
+        val others = usable(data.others).map(Sniff::clean)
+        if (no != pageNo || (mine.isEmpty() && others.isEmpty())) return false
+        (mine + others).forEach { MediaRequests.noteFoundIn(it, page, via) }
+        synchronized(streamLock) {
+            if (mine.isNotEmpty()) own = mine
+            written = (written + others).distinct().take(24)
+            show()
+        }
+        return mine.isNotEmpty()
+    }
+
+    /**
+     * On short-form pages the video's address only comes with a list their script asks for: the app asks for it
+     * too, as the page, so the button is there without waiting for the video. When the site doesn't answer the
+     * app, the page itself is made to ask once more, and [PageStreams.HOOK] reads along.
+     */
+    private fun askShortsApi() {
+        val page = url.value
+        val api = PageData.shortsApi(page) ?: return
+        if (shortsApi != null) return
+        shortsApi = owner.scope.launch {
+            for (wait in longArrayOf(0, 1_500, 4_000)) {
+                delay(wait)
+                if (synchronized(streamLock) { own.isNotEmpty() }) return@launch
+                val ua = view?.settings?.userAgentString
+                val text = withContext(Dispatchers.IO) { Direct.data(MediaRequests.source(api, page, ua)) }
+                if (text != null && takeData(text, page, api, MediaRequests.Via.API)) return@launch
+                view?.evaluateJavascript("fetch(" + org.json.JSONObject.quote(api) + ",{credentials:'include'}).catch(function(){})", null)
+            }
         }
     }
 
@@ -280,6 +355,7 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
 
     internal fun destroy() {
         streamScan?.cancel()
+        shortsApi?.cancel()
         lookup?.cancel()
         postLookup?.cancel()
         view?.let { owner.release(it) }
