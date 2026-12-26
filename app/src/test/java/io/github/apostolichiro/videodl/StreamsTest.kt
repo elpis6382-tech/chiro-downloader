@@ -1,5 +1,6 @@
 package io.github.apostolichiro.videodl
 
+import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.Streams
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -49,6 +50,48 @@ class StreamsTest {
         // Nothing readable: the newest one.
         assertEquals(streams[0], Streams.pick(streams) { null }!!.url)
     }
+
+    @Test
+    fun picksTheListOfQualitiesAndNotTheOneThatPlayed() {
+        val pages = mapOf(
+            "https://cdn.example.com/v/master.m3u8" to master,
+            "https://cdn.example.com/v/480/index.m3u8" to media(600.0, 601.5),
+            "https://cdn.example.com/v/1080/index.m3u8" to media(600.0, 600.0),
+        )
+        val played = "https://cdn.example.com/v/480/index.m3u8"
+        val pick = Streams.pick(listOf(played, "https://cdn.example.com/v/master.m3u8")) { pages[it] }!!
+        assertEquals("https://cdn.example.com/v/master.m3u8", pick.url)
+        assertEquals(1080, pick.height)
+        // Also when the player went through many others after it.
+        val many = (1..8).map { "https://cdn.example.com/x/$it.m3u8" }
+        val late = Streams.pick(many + played + "https://cdn.example.com/v/master.m3u8") { pages[it] ?: media(600.0, 600.0) }!!
+        assertEquals("https://cdn.example.com/v/master.m3u8", late.url)
+        // A list that doesn't say its sizes still wins over one of its entries.
+        val plain = mapOf("https://c/m.m3u8" to "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9\na.m3u8", "https://c/a.m3u8" to media(60.0), "https://c/b.m3u8" to media(60.0))
+        assertEquals("https://c/m.m3u8", Streams.pick(listOf("https://c/b.m3u8", "https://c/m.m3u8")) { plain[it] }!!.url)
+    }
+
+    @Test
+    fun findsSoundThatComesSeparately() {
+        val p = Streams.parse(
+            """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="hi",NAME="English",LANGUAGE="en",URI="en.m3u8"
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="hi",NAME="한국어, 원음",DEFAULT=YES,URI="ko.m3u8"
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="sub",NAME="자막",URI="sub.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",AUDIO="hi",SUBTITLES="sub"
+            1080.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,AUDIO="inside"
+            360.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180
+            180.m3u8
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="inside",NAME="main",DEFAULT=YES
+            """.trimIndent(),
+            "https://cdn.example.com/v/master.m3u8",
+        )
+        assertEquals(listOf("https://cdn.example.com/v/ko.m3u8", null, null), p.variants.map { it.audio })
+        assertEquals("https://cdn.example.com/v/ko.m3u8", Streams.best(p.variants)!!.audio)
+    }
 }
 
 class StreamsMediaTest {
@@ -78,5 +121,44 @@ class StreamsMediaTest {
         assertEquals(15, Streams.iv(m.segments[0].key!!, 7)[15].toInt())
         assertEquals(7, Streams.iv(Streams.Key("AES-128", "k", null), 7)[15].toInt())
         assertEquals("encryption SAMPLE-AES", Streams.media("#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:1,\na.ts", "https://x/").unsupported)
+    }
+}
+
+class PageStreamsTest {
+    private val own = "https://site.tv/hls/0123456789ABCDEF0123456789ABCDEF.m3u8"
+    private val other = "https://site.tv/hls/FEDCBA9876543210FEDCBA9876543210.m3u8"
+
+    @Test
+    fun streamsWrittenInAPageCountUntilOnePlays() {
+        assertEquals(2, Sniff.kind(own))
+        val file = "https://site.tv/intro.mp4"
+        val seen = Sniff.addWritten(listOf(file), listOf(own, other, own, "https://site.tv/app.js"))
+        assertEquals(listOf(own, other, file), seen)
+        assertTrue(Sniff.hasStream(seen))
+        // What the page really plays replaces what was only written in it, and stays when it is read again.
+        val played = Sniff.addPlayed(seen, setOf(own, other), other)
+        assertEquals(listOf(other, file), played)
+        assertEquals(played, Sniff.addWritten(played, listOf(own)))
+        assertEquals(played, Sniff.addPlayed(played, setOf(own, other), other))
+    }
+
+    @Test
+    fun theListOfQualitiesStaysWhenThePlayerLoadsOneOfThem() {
+        val oneQuality = "https://site.tv/hls/480/index.m3u8"
+        val playing = Sniff.addPlayed(Sniff.addWritten(emptyList(), listOf(own)), setOf(own), own)
+        assertEquals(listOf(oneQuality, own), Sniff.addPlayed(playing, emptySet(), oneQuality))
+    }
+
+    @Test
+    fun anAdPlayingFirstDoesNotHideThePagesVideo() {
+        val ad = "https://site.tv/ads/preroll.m3u8"
+        assertEquals(listOf(ad, own), Sniff.addPlayed(listOf(own), setOf(own), ad))
+        assertEquals(listOf(own, ad), Sniff.addWritten(listOf(ad), listOf(own)))
+    }
+
+    @Test
+    fun aPageListingManyVideosDoesNotGuess() {
+        val list = (1..8).map { "https://site.tv/hls/000000000000000$it.m3u8" }
+        assertEquals(emptyList<String>(), Sniff.addWritten(emptyList(), list))
     }
 }

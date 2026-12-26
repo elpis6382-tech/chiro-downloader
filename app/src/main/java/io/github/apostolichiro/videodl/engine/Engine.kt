@@ -285,8 +285,13 @@ object Engine {
     /**
      * Copies the video and sound of [input] into a real MP4 at [out] with ffmpeg (no re-encoding).
      * With [forceTs] the input is read as MPEG-TS, which also gets past pieces disguised as pictures.
+     * Sound that comes in a file of its own is given as [audio] ([audioTs]: read it as MPEG-TS). [sameClock]: both
+     * files' times are on one clock and are kept as they are; otherwise both simply start at zero.
      */
-    fun remux(ctx: Context, input: File, out: File, forceTs: Boolean): Boolean {
+    fun remux(
+        ctx: Context, input: File, out: File, forceTs: Boolean,
+        audio: File? = null, audioTs: Boolean = false, sameClock: Boolean = false,
+    ): Boolean {
         init(ctx)
         out.delete()
         val ffmpeg = File(ctx.applicationInfo.nativeLibraryDir, "libffmpeg.so")
@@ -294,8 +299,17 @@ object Engine {
         val base = File(ctx.noBackupFilesDir, YoutubeDL.baseName)
         return try {
             val cmd = mutableListOf(ffmpeg.absolutePath, "-hide_banner", "-loglevel", "error", "-y")
+            if (audio != null && sameClock) cmd += "-copyts"
             if (forceTs) cmd += listOf("-f", "mpegts")
-            cmd += listOf("-i", input.absolutePath, "-map", "0:v?", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart", out.absolutePath)
+            cmd += listOf("-i", input.absolutePath)
+            if (audio != null) {
+                if (audioTs) cmd += listOf("-f", "mpegts")
+                cmd += listOf("-i", audio.absolutePath, "-map", "0:v?", "-map", "1:a")
+                if (sameClock) cmd += listOf("-avoid_negative_ts", "make_zero")
+            } else {
+                cmd += listOf("-map", "0:v?", "-map", "0:a?")
+            }
+            cmd += listOf("-c", "copy", "-movflags", "+faststart", out.absolutePath)
             val pb = ProcessBuilder(cmd).redirectErrorStream(true)
             pb.environment()["LD_LIBRARY_PATH"] =
                 "${base.absolutePath}/packages/ffmpeg/usr/lib:${base.absolutePath}/packages/python/usr/lib"

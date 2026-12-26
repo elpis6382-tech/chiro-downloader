@@ -62,6 +62,12 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     internal var opener: WebTab? = null
     private var lookup: Job? = null
     private var postLookup: Job? = null
+    private var streamScan: Job? = null
+    /** Those of [found] that are only written in the page, not seen playing. */
+    private var written: Set<String> = emptySet()
+    /** The streams of the page before, on sites that change pages without reloading: they aren't this page's. */
+    private var previous: Set<String> = emptySet()
+    private val streamLock = Any()
     private var lookedUp: String? = null
 
     val isHome get() = url.value.isEmpty()
@@ -115,6 +121,7 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
 
     /** Back to the app's home page in this tab (the WebView is let go). */
     fun showHome() {
+        onNewPage()
         lookup?.cancel()
         view?.let { owner.release(it) }
         view = null
@@ -123,13 +130,72 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         title.value = ""
         owner.barHidden.value = false
         progress.value = 100
-        found.value = emptyList()
         info.value = null
         postLookup?.cancel()
         post.value = null
         lookedUp = null
         canGoBack.value = false
         canGoForward.value = false
+    }
+
+    /** A new page is loading: what the one before it had is gone. */
+    internal fun onNewPage() {
+        streamScan?.cancel()
+        previous = emptySet()
+        synchronized(streamLock) {
+            written = emptySet()
+            found.value = emptyList()
+        }
+    }
+
+    /** The page asked for [u] (called from the WebView's own threads). */
+    internal fun onRequest(u: String) {
+        if (Sniff.kind(u) == null) return
+        synchronized(streamLock) {
+            found.update { Sniff.addPlayed(it, written, u) }
+            // The rest of what the player loads (the same video's other qualities) must not push this one out.
+            if (Sniff.isReal(u)) written = emptySet()
+        }
+    }
+
+    /**
+     * Looks for HLS streams in the page itself: what it already loaded (a request can slip by while the page is
+     * still starting) and addresses written in it before anything plays. Players are often set up a moment
+     * after the page is done, so it looks a few more times until there is a stream. Sites yt-dlp knows don't need it.
+     */
+    internal fun findStreams(firstDelayMs: Long = 0) {
+        streamScan?.cancel()
+        if (isHome || Web.isVideoPage(url.value)) return
+        streamScan = owner.scope.launch {
+            for (wait in longArrayOf(firstDelayMs, 2_000, 3_000, 5_000, 10_000, 20_000)) {
+                delay(wait)
+                if (Sniff.hasStream(found.value)) return@launch
+                val v = view ?: return@launch
+                v.evaluateJavascript(STREAMS_JS) { r -> if (view === v) onStreams(r) }
+            }
+        }
+    }
+
+    private fun onStreams(result: String?) {
+        try {
+            if (result == null || result == "null") return
+            val o = org.json.JSONObject(result)
+            // The answer of a page that was left in the meantime.
+            if (Links.normalize(o.getString("page")) != Links.normalize(url.value)) return
+            fun list(name: String): List<String> {
+                val a = o.getJSONArray(name)
+                return (0 until a.length()).map { a.getString(it) }
+                    .filterNot { Sniff.clean(it) in previous || AdBlock.blocks(android.net.Uri.parse(it).host ?: "") }
+            }
+            list("loaded").forEach { onRequest(it) }
+            val inPage = list("written")
+            synchronized(streamLock) {
+                val before = found.value
+                found.value = Sniff.addWritten(before, inPage)
+                written = written + (found.value - before.toSet())
+            }
+        } catch (_: Exception) {
+        }
     }
 
     internal fun onUrl(u: String) {
@@ -142,7 +208,11 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         val key = Links.normalize(u)
         if (key == lookedUp) return
         // Another page (also when a site changes pages without reloading): the videos seen so far were the old page's.
-        if (lookedUp != null) found.value = emptyList()
+        if (lookedUp != null) synchronized(streamLock) {
+            previous = previous + found.value
+            written = emptySet()
+            found.value = emptyList()
+        }
         lookedUp = key
         if (owner.current.value === this) owner.barHidden.value = false
         lookup?.cancel()
@@ -192,6 +262,7 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     }
 
     internal fun destroy() {
+        streamScan?.cancel()
         lookup?.cancel()
         postLookup?.cancel()
         view?.let { owner.release(it) }
@@ -203,6 +274,51 @@ private const val META_JS =
     "(function(){var q=function(n){var e=document.querySelector('meta[property=\"'+n+'\"],meta[name=\"'+n+'\"]');" +
         "return e&&e.content?e.content:null};var u=q('og:image')||q('twitter:image');" +
         "return u?new URL(u,location.href).href:null})()"
+
+/**
+ * The .m3u8 addresses on a page (and in its frames, where the browser allows it): "loaded" by its player, and
+ * "written" in its HTML or scripts. Walks outwards from each ".m3u8" instead of using one big pattern, which
+ * would take very long on pages with large pictures inside their HTML.
+ */
+private const val STREAMS_JS = """(function(){
+  var loaded = [], written = [];
+  function add(list, u, base) {
+    try { u = new URL(u, base).href; } catch (e) { return; }
+    if (/^https?:.*\.m3u8/i.test(u) && list.indexOf(u) < 0 && list.length < 12) list.push(u);
+  }
+  // [t] is the text around a ".m3u8" and [end] where that starts in it. The address can be inside another one
+  // (player.html?file=https%3A%2F%2F...) or behind a label ([1080p]https://...).
+  function addText(t, end, base) {
+    var head = t.slice(0, end), i = head.search(/https?%3A%2F%2F(?!.*https?%3A)/i);
+    if (i >= 0) {
+      try { t = decodeURIComponent(t.slice(i).split('&')[0]); } catch (e) { return; }
+    } else if ((i = head.search(/https?:\/\/(?!.*https?:\/\/)/i)) > 0) {
+      t = t.slice(i);
+    } else if (head.indexOf('?') >= 0 || /^[\w-]+=/.test(head)) {
+      t = t.slice(head.lastIndexOf('=') + 1);
+    }
+    add(written, t, base);
+  }
+  function scan(d, w, depth) {
+    var base = d.baseURI;
+    try { w.performance.getEntriesByType('resource').forEach(function(e) { if (/\.m3u8/i.test(e.name)) add(loaded, e.name, base); }); } catch (e) {}
+    d.querySelectorAll('video,source').forEach(function(m) { var s = m.currentSrc || m.src; if (s && /\.m3u8/i.test(s)) add(loaded, s, base); });
+    var h = d.documentElement ? d.documentElement.outerHTML : '';
+    if (/\.m3u8/i.test(h)) {
+      h = h.replace(/\\u002f/gi, '/').replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/g, '&').replace(/&quot;/g, '"');
+      var stop = /[\s"'<>()`\\]/, at = /\.m3u8/gi, m;
+      while ((m = at.exec(h)) && written.length < 12) {
+        var a = m.index, b = m.index + 5;
+        while (a > 0 && m.index - a < 2000 && !stop.test(h[a - 1])) a--;
+        if (/^(\?|%3F)/i.test(h.substr(b, 3))) while (b < h.length && b - m.index < 2000 && !stop.test(h[b])) b++;
+        addText(h.slice(a, b), m.index - a, base);
+      }
+    }
+    if (depth < 2) d.querySelectorAll('iframe').forEach(function(f) { try { if (f.contentDocument) scan(f.contentDocument, f.contentWindow, depth + 1); } catch (e) {} });
+  }
+  scan(document, window, 0);
+  return {page: location.href, loaded: loaded, written: written};
+})()"""
 
 /** The app's browser: any number of tabs, one in front. */
 @SuppressLint("SetJavaScriptEnabled")
@@ -388,15 +504,16 @@ class Tabs(
             }
 
             override fun onPageStarted(view: WebView, pageUrl: String, favicon: Bitmap?) {
-                tab.found.value = emptyList()
                 tab.pageImage.value = null
                 tab.onUrl(pageUrl)
+                tab.onNewPage()
             }
 
             override fun onPageFinished(view: WebView, pageUrl: String) {
                 tab.onUrl(view.url ?: pageUrl)
                 view.title?.takeIf { it.isNotBlank() }?.let { tab.title.value = it }
                 tab.readMeta()
+                tab.findStreams()
                 CookieManager.getInstance().flush()
             }
 
@@ -404,6 +521,7 @@ class Tabs(
                 // Single-page sites (YouTube, Instagram...) change the address without loading a new page.
                 tab.onUrl(pageUrl)
                 tab.readMeta(1500)
+                tab.findStreams(1500)
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -412,8 +530,7 @@ class Tabs(
                 if (host != null && !request.isForMainFrame && Store.adBlock && AdBlock.blocks(host)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
-                val s = u.toString()
-                if (Sniff.kind(s) != null) tab.found.update { Sniff.add(it, s) }
+                tab.onRequest(u.toString())
                 return null
             }
         }

@@ -9,7 +9,8 @@ import java.net.URL
  * playlist (a few small downloads, well under a second).
  */
 object Streams {
-    data class Variant(val url: String, val bandwidth: Long, val height: Int?)
+    /** [audio]: the playlist its sound comes from, when the sound is a stream of its own. */
+    data class Variant(val url: String, val bandwidth: Long, val height: Int?, val audio: String? = null)
 
     /** What a playlist says: the variants of a master playlist, or the length of a media playlist. */
     data class Playlist(val variants: List<Variant>, val seconds: Double?)
@@ -24,6 +25,13 @@ object Streams {
     fun parse(text: String, base: String): Playlist {
         val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
         val variants = mutableListOf<Variant>()
+        // Sound that comes separately: each group's tracks (the attributes of their lines), in order.
+        val sounds = lines.filter { it.startsWith("#EXT-X-MEDIA:", ignoreCase = true) }.map(::attrs)
+            .filter { it["TYPE"].equals("AUDIO", ignoreCase = true) }.groupBy { it["GROUP-ID"] }
+        // The group's own choice, or its first track. One without an address is already inside the video.
+        fun soundOf(group: String?): String? = sounds[group]?.takeIf { group != null }
+            ?.let { g -> g.firstOrNull { it["DEFAULT"].equals("YES", ignoreCase = true) } ?: g.first() }
+            ?.get("URI")?.let { resolve(base, it) }
         var seconds = 0.0
         var segments = 0
         var i = 0
@@ -35,7 +43,7 @@ object Streams {
                     val h = Regex("""RESOLUTION=\d+x(\d+)""").find(l)?.groupValues?.get(1)?.toIntOrNull()
                     val next = lines.getOrNull(i + 1)
                     if (next != null && !next.startsWith("#")) {
-                        variants += Variant(resolve(base, next), bw, h)
+                        variants += Variant(resolve(base, next), bw, h, soundOf(attrs(l)["AUDIO"]))
                         i++
                     }
                 }
@@ -117,22 +125,32 @@ object Streams {
 
     /**
      * The stream that is most likely the page's own video: the longest one that doesn't look like an ad or
-     * preview. [get] fetches a playlist's text (null when it can't be read). Falls back to the first stream.
+     * preview. A player loads the list of qualities and then the one it plays, which are equally long: the list
+     * wins, so the best quality is downloaded and not the one that happened to play.
+     * [get] fetches a playlist's text (null when it can't be read). Falls back to the first stream.
      */
     fun pick(streams: List<String>, get: (String) -> String?): Pick? {
         if (streams.isEmpty()) return null
-        val measured = streams.take(6).map { s ->
+        // Newest first; the list of qualities is loaded before anything it lists, so the oldest are looked at too.
+        val lists = mutableSetOf<String>()
+        val measured = (streams.take(6) + streams.filter { Sniff.kind(it) == 2 }.takeLast(2)).distinct().map { s ->
             if (Sniff.kind(s) != 2) return@map Pick(s, null, null)
             val text = get(s) ?: return@map Pick(s, null, null)
             val p = parse(text, s)
             if (p.variants.isEmpty()) return@map Pick(s, p.seconds, null)
+            lists += s
             val v = best(p.variants)!!
             val inner = get(v.url)?.let { parse(it, v.url) }
             Pick(s, inner?.seconds, v.height)
         }
         val real = measured.filterNot { looksLikeExtra(it.url) }.ifEmpty { measured }
-        return real.filter { it.seconds != null }.maxByOrNull { it.seconds!! } ?: real.first()
+        val longest = real.maxOfOrNull { it.seconds ?: 0.0 } ?: 0.0
+        return real.filter { it.seconds != null && it.seconds >= longest - SAME_LENGTH }
+            .maxWithOrNull(compareBy<Pick>({ it.height ?: 0 }, { it.url in lists })) ?: real.first()
     }
+
+    /** Qualities of one video can differ this much in length (seconds). */
+    private const val SAME_LENGTH = 3.0
 
     /** Plain HTTP fetch of a playlist with the page's headers (and cookies, when given). */
     fun fetchText(url: String, referer: String?, userAgent: String?, cookie: String?): String? = try {

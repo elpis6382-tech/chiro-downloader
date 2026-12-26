@@ -235,6 +235,32 @@ object Sniff {
         val files = rest.filter { kind(it) != 2 }
         return (if (k == 2) listOf(u) + streams + files else streams + listOf(u) + files).take(max)
     }
+
+    /** A stream that isn't an ad or a preview. */
+    fun isReal(url: String): Boolean = kind(url) == 2 && !Streams.looksLikeExtra(url)
+
+    /** Whether [seen] already holds the page's video. */
+    fun hasStream(seen: List<String>): Boolean = seen.any(::isReal)
+
+    /**
+     * Adds [url], which the page was seen loading. What plays is the page's video: the streams that were
+     * only [written] in the page (see [addWritten]) make way for it.
+     */
+    fun addPlayed(seen: List<String>, written: Set<String>, url: String): List<String> =
+        add(if (isReal(url)) seen.filterNot { it in written } else seen, url)
+
+    /**
+     * Adds the streams written in a page's text (in page order), for as long as none was seen playing.
+     * A page that lists many of them doesn't say which one is its own, so those are left out.
+     */
+    fun addWritten(seen: List<String>, urls: List<String>): List<String> {
+        if (hasStream(seen)) return seen
+        val streams = urls.filter { kind(it) == 2 }.map(::clean).distinct()
+        if (streams.size > MAX_WRITTEN) return seen
+        return streams.asReversed().fold(seen) { list, u -> add(list, u) }
+    }
+
+    private const val MAX_WRITTEN = 4
 }
 
 /** yt-dlp's English errors turned into something a person can act on. */

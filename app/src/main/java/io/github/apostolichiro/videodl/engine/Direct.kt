@@ -19,7 +19,7 @@ import javax.crypto.spec.SecretKeySpec
  * Downloads a video the browser saw a page play the way the browser itself fetched it: Android's own
  * connection, the page's cookies, the browser's User-Agent, Referer and Origin. Some sites refuse
  * yt-dlp's requests (403) but not these. HLS streams are fetched piece by piece (6 at a time, AES-128
- * decrypted when needed) and put together into an MP4 with ffmpeg.
+ * decrypted when needed) and put together into an MP4 with ffmpeg, with their sound when that is a stream of its own.
  */
 object Direct {
     private const val TAG = "VideoDl"
@@ -116,32 +116,50 @@ object Direct {
         return t
     }
 
+    /** One stream of pieces (the video, or its sound when that comes separately) and where its pieces are kept. */
+    private class Track(val segments: List<Streams.Segment>, val parts: File, val joined: File, val jumps: Boolean) {
+        fun file(i: Int) = File(parts, "%05d.bin".format(i))
+        fun ok(i: Int) = File(parts, "%05d.ok".format(i))
+        val map get() = segments.first().map
+    }
+
+    private fun track(playlist: String, url: String, dir: File, name: String): Track {
+        val media = Streams.media(playlist, url)
+        media.unsupported?.let { throw Unsupported(it) }
+        if (media.segments.isEmpty()) throw IOException("empty stream")
+        return Track(
+            media.segments, File(dir, name).apply { mkdirs() }, File(dir, "$name.joined"),
+            jumps = playlist.contains("#EXT-X-DISCONTINUITY", ignoreCase = true),
+        )
+    }
+
     private fun hls(
         ctx: Context, url: String, h: Headers, dir: File, name: String,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         var mediaUrl = url
         var playlist = text(url, h, stopped)
-        val top = Streams.parse(playlist, url)
-        if (top.variants.isNotEmpty()) {
-            mediaUrl = Streams.best(top.variants)!!.url
+        val best = Streams.best(Streams.parse(playlist, url).variants)
+        if (best != null) {
+            mediaUrl = best.url
             playlist = text(mediaUrl, h, stopped)
         }
-        val media = Streams.media(playlist, mediaUrl)
-        media.unsupported?.let { throw Unsupported(it) }
-        val segments = media.segments
-        if (segments.isEmpty()) throw IOException("empty stream")
+        val video = track(playlist, mediaUrl, dir, "parts")
+        val audio = best?.audio?.takeIf { it != mediaUrl }?.let { track(text(it, h, stopped), it, dir, "parts-audio") }
+        val tracks = listOfNotNull(video, audio)
+        // Side by side, so the size estimate holds from the start.
+        val pieces = tracks.flatMap { t -> t.segments.indices.map { t to it } }.sortedBy { it.second }
 
-        val parts = File(dir, "parts").apply { mkdirs() }
         val keys = ConcurrentHashMap<String, ByteArray>()
-        val done = AtomicInteger(segments.indices.count { File(parts, "%05d.ok".format(it)).exists() })
+        val done = AtomicInteger(pieces.count { (t, i) -> t.ok(i).exists() })
         val got = AtomicLong(0)
         val started = System.currentTimeMillis()
         val pool = Executors.newFixedThreadPool(6)
         val futures = mutableListOf<Future<*>>()
         try {
-            segments.forEachIndexed { i, seg ->
-                if (File(parts, "%05d.ok".format(i)).exists()) return@forEachIndexed
+            pieces.forEach { (t, i) ->
+                if (t.ok(i).exists()) return@forEach
+                val seg = t.segments[i]
                 futures += pool.submit {
                     var data = bytes(seg.url, h, stopped, got)
                     seg.key?.let { k ->
@@ -150,15 +168,15 @@ object Direct {
                         c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(Streams.iv(k, seg.sequence)))
                         data = c.doFinal(data)
                     }
-                    File(parts, "%05d.bin".format(i)).writeBytes(data)
-                    File(parts, "%05d.ok".format(i)).createNewFile()
+                    t.file(i).writeBytes(data)
+                    t.ok(i).createNewFile()
                     done.incrementAndGet()
                 }
             }
             // Report progress while the pieces come in.
             while (futures.any { !it.isDone }) {
                 if (stopped()) throw Stopped()
-                report(done.get(), segments.size, got.get(), started, onProgress)
+                report(done.get(), pieces.size, got.get(), started, onProgress)
                 Thread.sleep(500)
             }
             futures.forEach { f ->
@@ -171,19 +189,40 @@ object Direct {
         } finally {
             pool.shutdownNow()
         }
-        report(done.get(), segments.size, got.get(), started, onProgress)
+        report(done.get(), pieces.size, got.get(), started, onProgress)
 
         // Put the pieces together (fMP4 streams start with their init piece), then make a real MP4 of it.
-        val joined = File(dir, "joined.bin")
-        joined.outputStream().buffered(1 shl 20).use { out ->
-            segments.firstOrNull()?.map?.let { out.write(bytes(it, h, stopped)) }
-            segments.indices.forEach { i -> File(parts, "%05d.bin".format(i)).inputStream().use { it.copyTo(out, 1 shl 20) } }
+        tracks.forEach { t ->
+            t.joined.outputStream().buffered(1 shl 20).use { out ->
+                t.map?.let { out.write(bytes(it, h, stopped)) }
+                t.segments.indices.forEach { i -> t.file(i).inputStream().use { it.copyTo(out, 1 shl 20) } }
+            }
         }
         val result = File(dir, "$name.mp4")
-        if (!Engine.remux(ctx, joined, result, forceTs = segments.first().map == null)) throw IOException("could not make an MP4 of the stream")
-        joined.delete()
-        parts.deleteRecursively()
+        val made = if (audio == null) Engine.remux(ctx, video.joined, result, forceTs = video.map == null)
+        else {
+            val plainAudio = audio.map == null && isPlainAudio(audio.joined)
+            Engine.remux(
+                ctx, video.joined, result, forceTs = video.map == null,
+                audio = audio.joined, audioTs = audio.map == null && !plainAudio,
+                // Sound in a plain audio file has no clock of its own, and one that jumps can't be trusted.
+                sameClock = !plainAudio && (video.map == null) == (audio.map == null) && !video.jumps && !audio.jumps,
+            )
+        }
+        if (!made) throw IOException("could not make an MP4 of the stream")
+        tracks.forEach { t ->
+            t.joined.delete()
+            t.parts.deleteRecursively()
+        }
         return result
+    }
+
+    /** Sound pieces can be plain AAC, MP3 or AC-3 instead of MPEG-TS (told by their first bytes). */
+    private fun isPlainAudio(f: File): Boolean {
+        val head = ByteArray(3)
+        if (f.inputStream().use { it.read(head) } < 3) return false
+        val (a, b) = head[0].toInt() and 0xFF to (head[1].toInt() and 0xFF)
+        return String(head, Charsets.ISO_8859_1) == "ID3" || (a == 0xFF && b >= 0xE0) || (a == 0x0B && b == 0x77)
     }
 
     private fun report(done: Int, total: Int, bytes: Long, started: Long, onProgress: (Long, Long?, Float?, Double?) -> Unit) {
