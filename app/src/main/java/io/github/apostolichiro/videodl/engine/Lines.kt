@@ -202,6 +202,8 @@ object Links {
 object Sniff {
     private val manifest = Regex("""\.(m3u8|mpd)$""", RegexOption.IGNORE_CASE)
     private val file = Regex("""\.(mp4|m4v|webm|mov|mkv|flv|3gp)$""", RegexOption.IGNORE_CASE)
+    // A page (often the shell around a player) or its scripts: never the video itself, whatever its address mentions.
+    private val pageFile = Regex("""\.(shtml|html?|js|css)$""", RegexOption.IGNORE_CASE)
     // Pieces of a stream, not something to download on its own.
     private val pieceParams = Regex("""[?&](bytestart|byteend|range)=[^&]*""", RegexOption.IGNORE_CASE)
     private val skipHosts = listOf("googlevideo.com", "doubleclick.net", "googlesyndication.com", "googleadservices.com")
@@ -213,12 +215,16 @@ object Sniff {
         if (skipHosts.any { host == it || host.endsWith(".$it") }) return null
         val path = url.substringBefore('#').substringBefore('?')
         return when {
+            isPage(url) -> null
             manifest.containsMatchIn(path) -> 2
             file.containsMatchIn(path) -> 1
             url.contains(".m3u8?", ignoreCase = true) -> 2
             else -> null
         }
     }
+
+    /** Whether [url] is a web page, script or style by its name. */
+    fun isPage(url: String): Boolean = pageFile.containsMatchIn(url.substringBefore('#').substringBefore('?'))
 
     /** Drops byte-range parameters so the whole file is fetched. */
     fun clean(url: String): String {
@@ -243,21 +249,14 @@ object Sniff {
     fun hasStream(seen: List<String>): Boolean = seen.any(::isReal)
 
     /**
-     * Adds [url], which the page was seen loading. What plays is the page's video: the streams that were
-     * only [written] in the page (see [addWritten]) make way for it.
+     * What a page has to download: what it was seen loading ([played]). For as long as no stream was, also the
+     * streams [written] in it or in the data it fetched (in that order). A page that lists many of them doesn't
+     * say which one is its own, so those are left out.
      */
-    fun addPlayed(seen: List<String>, written: Set<String>, url: String): List<String> =
-        add(if (isReal(url)) seen.filterNot { it in written } else seen, url)
-
-    /**
-     * Adds the streams written in a page's text (in page order), for as long as none was seen playing.
-     * A page that lists many of them doesn't say which one is its own, so those are left out.
-     */
-    fun addWritten(seen: List<String>, urls: List<String>): List<String> {
-        if (hasStream(seen)) return seen
-        val streams = urls.filter { kind(it) == 2 }.map(::clean).distinct()
-        if (streams.size > MAX_WRITTEN) return seen
-        return streams.asReversed().fold(seen) { list, u -> add(list, u) }
+    fun merge(played: List<String>, written: List<String>): List<String> {
+        val streams = written.filter { kind(it) == 2 }.map(::clean).distinct()
+        if (hasStream(played) || streams.size > MAX_WRITTEN) return played
+        return streams.asReversed().fold(played) { list, u -> add(list, u) }
     }
 
     private const val MAX_WRITTEN = 4
@@ -287,7 +286,9 @@ object Errors {
             "live event will begin" in l || "premieres in" in l -> "아직 시작하지 않은 방송/최초 공개 영상이에요."
             "is live" in l || "live stream" in l && "not" in l -> "생방송 중인 영상은 끝난 뒤에 받아 주세요."
             "no space left" in l -> "저장공간이 부족해요. 공간을 비우고 다시 해보세요."
-            "403" in l || "forbidden" in l -> "사이트가 다운로드를 막았어요(403). 엔진을 업데이트하고 다시 해보세요."
+            "403" in l || "forbidden" in l -> "사이트가 다운로드를 막았어요(403). 앱 안 브라우저에서 영상을 다시 재생한 뒤 파란 버튼으로 받아 보세요."
+            "not a stream playlist" in l || "a web page, not a video" in l || "empty stream" in l || "file is empty" in l ->
+                "받은 내용이 영상이 아니에요. 페이지에서 영상을 재생한 뒤 다시 받아 보세요."
             "unable to download webpage" in l || "failed to resolve" in l || "network is unreachable" in l ||
                 "timed out" in l || "connection" in l || "getaddrinfo" in l || "name or service not known" in l ->
                 "인터넷 연결이 불안정해서 못 받았어요. 연결을 확인하고 다시 해보세요."

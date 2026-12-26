@@ -132,33 +132,42 @@ class PageStreamsTest {
     fun streamsWrittenInAPageCountUntilOnePlays() {
         assertEquals(2, Sniff.kind(own))
         val file = "https://site.tv/intro.mp4"
-        val seen = Sniff.addWritten(listOf(file), listOf(own, other, own, "https://site.tv/app.js"))
-        assertEquals(listOf(own, other, file), seen)
-        assertTrue(Sniff.hasStream(seen))
-        // What the page really plays replaces what was only written in it, and stays when it is read again.
-        val played = Sniff.addPlayed(seen, setOf(own, other), other)
-        assertEquals(listOf(other, file), played)
-        assertEquals(played, Sniff.addWritten(played, listOf(own)))
-        assertEquals(played, Sniff.addPlayed(played, setOf(own, other), other))
-    }
-
-    @Test
-    fun theListOfQualitiesStaysWhenThePlayerLoadsOneOfThem() {
+        assertEquals(listOf(own, other, file), Sniff.merge(listOf(file), listOf(own, other, own, "https://site.tv/app.js")))
+        // What the page really plays replaces what was only written in it.
+        assertEquals(listOf(other, file), Sniff.merge(listOf(other, file), listOf(own)))
         val oneQuality = "https://site.tv/hls/480/index.m3u8"
-        val playing = Sniff.addPlayed(Sniff.addWritten(emptyList(), listOf(own)), setOf(own), own)
-        assertEquals(listOf(oneQuality, own), Sniff.addPlayed(playing, emptySet(), oneQuality))
+        assertEquals(listOf(oneQuality, own), Sniff.merge(Sniff.add(listOf(own), oneQuality), listOf(own, other)))
     }
 
     @Test
     fun anAdPlayingFirstDoesNotHideThePagesVideo() {
         val ad = "https://site.tv/ads/preroll.m3u8"
-        assertEquals(listOf(ad, own), Sniff.addPlayed(listOf(own), setOf(own), ad))
-        assertEquals(listOf(own, ad), Sniff.addWritten(listOf(ad), listOf(own)))
+        assertEquals(listOf(own, ad), Sniff.merge(listOf(ad), listOf(own)))
     }
 
     @Test
     fun aPageListingManyVideosDoesNotGuess() {
         val list = (1..8).map { "https://site.tv/hls/000000000000000$it.m3u8" }
-        assertEquals(emptyList<String>(), Sniff.addWritten(emptyList(), list))
+        assertEquals(emptyList<String>(), Sniff.merge(emptyList(), list))
+        assertEquals(listOf(list[3]), Sniff.merge(listOf(list[3]), list))
+    }
+
+    @Test
+    fun aPlayerPageIsNotAVideo() {
+        assertEquals(null, Sniff.kind("https://site.tv/player.shtml"))
+        assertEquals(null, Sniff.kind("https://site.tv/player.shtml?file=https://cdn.tv/a.m3u8?t=1"))
+        assertEquals(null, Sniff.kind("https://site.tv/s/hls.js?x=.m3u8?"))
+        assertEquals(1, Sniff.kind("https://site.tv/a.mkv"))
+        assertTrue(Sniff.isPage("https://site.tv/v/Player.SHTML?id=1"))
+        assertTrue(!Sniff.isPage(own))
+    }
+
+    @Test
+    fun onlyTheSameVideoStandsInForTheChosenStream() {
+        fun media(s: Int) = "#EXTM3U\n#EXTINF:$s,\na.ts"
+        val pages = mapOf("https://c/main.m3u8" to media(1200), "https://c/mirror.m3u8" to media(1201), "https://c/next.m3u8" to media(300))
+        val ranked = Streams.rank(listOf("https://c/next.m3u8", "https://c/main.m3u8", "https://c/mirror.m3u8", "https://c/closed.m3u8", "https://c/promo.mp4")) { pages[it] }
+        assertEquals(listOf("https://c/main.m3u8", "https://c/mirror.m3u8", "https://c/closed.m3u8"), ranked.map { it.url })
+        assertEquals(emptyList<Streams.Pick>(), Streams.rank(emptyList()) { null })
     }
 }

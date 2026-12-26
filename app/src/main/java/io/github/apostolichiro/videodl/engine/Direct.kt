@@ -30,7 +30,62 @@ object Direct {
     /** Paused or cancelled. */
     class Stopped : Exception("stopped")
 
-    class Headers(val userAgent: String?, val referer: String?, val origin: String?, val cookie: (String) -> String?)
+    /** [extra]: what the page's player adds itself (a token...), only for [extraHost]. */
+    class Headers(
+        val userAgent: String?, val referer: String?, val origin: String?, val cookie: (String) -> String?,
+        val extra: Map<String, String> = emptyMap(), val extraHost: String? = null,
+    )
+
+    /** An address to download, and the headers to ask for it with (the next ones when the site refuses the first). */
+    class Source(val url: String, val headers: List<Headers>)
+
+    /** The first of [sources] that works. Each keeps its pieces apart: two streams' pieces must never be mixed. */
+    fun downloadFirst(
+        ctx: Context, sources: List<Source>, dir: File, name: String,
+        stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
+    ): File {
+        var first: Exception? = null
+        for (s in sources) for (h in s.headers) {
+            try {
+                return download(ctx, s.url, h, File(dir, Integer.toHexString(s.url.hashCode())), name, stopped, onProgress)
+            } catch (e: Stopped) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "direct download of ${s.url} failed", e)
+                if (first == null) first = e
+                if (!refused(e)) break
+            }
+        }
+        throw first ?: IOException("nothing to download")
+    }
+
+    private fun refused(e: Exception) = e.message?.let { "HTTP Error 401" in it || "HTTP Error 403" in it } == true
+
+    /** A playlist's text, asked for like a download; null when it can't be read (a quick try, nothing is repeated). */
+    fun playlist(s: Source): String? {
+        for (h in s.headers) {
+            try {
+                val c = open(s.url, h, quick = true)
+                try {
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    c.inputStream.use { i ->
+                        while (out.size() < (2 shl 20)) {
+                            val n = i.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    return out.toString("UTF-8").takeIf { it.trimStart('\uFEFF', ' ', '\r', '\n').startsWith("#EXTM3U") }
+                } finally {
+                    c.disconnect()
+                }
+            } catch (e: Exception) {
+                if (!refused(e)) return null
+            }
+        }
+        return null
+    }
 
     /** [onProgress]: bytes so far, total bytes (estimated for streams), share done, bytes per second. */
     fun download(
@@ -43,12 +98,12 @@ object Direct {
         return if (isStream) hls(ctx, url, h, dir, safe, stopped, onProgress) else file(url, h, dir, safe, stopped, onProgress)
     }
 
-    private fun open(url: String, h: Headers, range: Long? = null): HttpURLConnection {
+    private fun open(url: String, h: Headers, range: Long? = null, quick: Boolean = false): HttpURLConnection {
         var current = url
         repeat(6) {
             val c = (URL(current).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 30_000
+                connectTimeout = if (quick) 5_000 else 15_000
+                readTimeout = if (quick) 6_000 else 30_000
                 instanceFollowRedirects = false
                 h.userAgent?.let { setRequestProperty("User-Agent", it) }
                 h.referer?.let { setRequestProperty("Referer", it) }
@@ -56,6 +111,7 @@ object Direct {
                 if (h.origin != null && !current.startsWith(h.origin)) setRequestProperty("Origin", h.origin)
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("Accept-Language", "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")
+                if (h.extraHost != null && getURL().host.equals(h.extraHost, ignoreCase = true)) h.extra.forEach { (k, v) -> setRequestProperty(k, v) }
                 h.cookie(current)?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
                 range?.let { setRequestProperty("Range", "bytes=$it-") }
             }
@@ -240,6 +296,7 @@ object Direct {
         val have = if (part.exists()) part.length() else 0L
         val c = open(url, h, range = have.takeIf { it > 0 })
         try {
+            if (c.contentType?.startsWith("text/html", ignoreCase = true) == true) throw IOException("a web page, not a video")
             val resumed = c.responseCode == 206
             val total = c.contentLengthLong.takeIf { it > 0 }?.let { if (resumed) it + have else it }
             var count = if (resumed) have else 0L
@@ -264,6 +321,7 @@ object Direct {
                 }
             }
             if (total != null && part.length() < total) throw IOException("download cut short")
+            if (part.length() == 0L) throw IOException("the file is empty")
         } finally {
             c.disconnect()
         }

@@ -42,7 +42,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import android.webkit.CookieManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -54,12 +53,14 @@ import io.github.apostolichiro.videodl.InfoState
 import io.github.apostolichiro.videodl.InstaPosts
 import io.github.apostolichiro.videodl.Infos
 import io.github.apostolichiro.videodl.Job
+import io.github.apostolichiro.videodl.MediaRequests
 import io.github.apostolichiro.videodl.NewJob
 import io.github.apostolichiro.videodl.Origin
 import io.github.apostolichiro.videodl.QuickMeta
 import io.github.apostolichiro.videodl.SheetRequest
 import io.github.apostolichiro.videodl.Status
 import io.github.apostolichiro.videodl.Store
+import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Estimate
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.Instagram
@@ -95,22 +96,24 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     }
     val info = if (req.info != null) shared ?: InfoState.Loading else own ?: InfoState.Loading
     val preview = (info as? InfoState.Ready)?.preview
-    // An ordinary page whose video the browser already saw playing: that video can be downloaded right away,
-    // no need to wait for yt-dlp to read the page (sites it knows, like Instagram, still wait: their
-    // played streams are often picture-only pieces).
-    val streamNow = preview == null && req.found.isNotEmpty() && !Web.isVideoPage(req.url)
-    // Of the videos the page played, the one that is the page's own (the longest; not an ad or a preview).
-    suspend fun choose(): Streams.Pick? = withContext(Dispatchers.IO) {
-        Streams.pick(req.found) { u ->
-            val cookie = try { CookieManager.getInstance().getCookie(u) } catch (_: Exception) { null }
-            Streams.fetchText(u, req.url, req.userAgent, cookie)
-        }
+    // What the browser found on the page, also when it only turns up while the sheet is open.
+    var found by remember(req) { mutableStateOf(req.found) }
+    LaunchedEffect(req) { req.live?.collect { if (it.isNotEmpty()) found = it } }
+    // An ordinary page whose video the browser caught: that stream is downloaded, asked for like the browser did,
+    // and yt-dlp is only the backup (sites it knows, like Instagram, still go to it first: their played streams
+    // are often picture-only pieces).
+    val ordinary = req.origin == Origin.BROWSER && !Web.isVideoPage(req.url)
+    val streamNow = ordinary && (Sniff.hasStream(found) || (preview == null && found.isNotEmpty()))
+    // Of the videos the page played, the one that is the page's own (the longest; not an ad or a preview), best first.
+    suspend fun choose(): List<Streams.Pick> = withContext(Dispatchers.IO) {
+        Streams.rank(found) { u -> Direct.playlist(MediaRequests.source(u, req.url, req.userAgent)) }
     }
-    val pick by produceState<Streams.Pick?>(null, req.found) {
-        if (req.found.isNotEmpty()) value = choose()
+    val ranked by produceState<List<Streams.Pick>?>(null, found) {
+        value = null
+        if (found.isNotEmpty()) value = choose()
     }
-    fun order(p: Streams.Pick?) = p?.let { listOf(it.url) + req.found.filterNot { u -> u == it.url } } ?: req.found
-    val streamOrder = order(pick)
+    val pick = ranked?.firstOrNull()
+    val streamOrder = ranked?.map { it.url } ?: found
     val quick by produceState<QuickMeta.Meta?>(null, req.url) {
         value = withContext(Dispatchers.IO) { QuickMeta.fetch(req.url) }
     }
@@ -150,10 +153,12 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
         },
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 28.dp)) {
-            Header(info, req, quick, streamNow, pick?.seconds, photos)
+            Header(info, req, quick, streamNow, pick?.seconds, photos, ordinary, found)
             Spacer(Modifier.height(18.dp))
 
             // What "최고 화질" comes to for this video, once the lookup knows.
+            // An ordinary page with nothing to download yet: its address alone isn't a video.
+            val nothingYet = ordinary && !streamNow && preview == null && photos == null && dup == null
             val best = preview?.choices?.get(Quality.BEST)
             val detail = when {
                 photos != null -> photos.summary
@@ -184,16 +189,19 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                 dup != null && done -> if (photos != null) "받은 사진 보기" else "받은 영상 보기"
                 dup != null -> "받는 중 보기"
                 photos != null -> if (photos.items.size == 1) "사진 다운로드" else "${photos.items.size}개 모두 다운로드"
-                preview?.isPlaylist == true -> "${preview.playlistCount}개 모두 다운로드"
+                nothingYet -> if (info is InfoState.Loading) "영상 찾는 중…" else "영상을 먼저 재생해 주세요"
+                !streamNow && preview?.isPlaylist == true -> "${preview.playlistCount}개 모두 다운로드"
                 else -> "다운로드"
             }
             Box(
-                Modifier.fillMaxWidth().height(54.dp).clip(RoundedCornerShape(16.dp)).background(LocalAccents.current.fab)
-                    .clickable {
+                Modifier.fillMaxWidth().height(54.dp).clip(RoundedCornerShape(16.dp))
+                    .then(if (nothingYet) Modifier.background(LocalAccents.current.fabIdle) else Modifier.background(LocalAccents.current.fab))
+                    .clickable(enabled = !(nothingYet && info is InfoState.Loading)) {
                         val d = dup
                         when {
                             d != null && done -> close { d.files.firstOrNull()?.let { f -> app.play(d, f) } }
                             d != null -> close { Store.tab.value = Store.TAB_PROGRESS }
+                            nothingYet -> close()
                             photos != null -> start(
                                 NewJob(
                                     url = req.url, quality = quality, origin = req.origin, referer = req.referer, pageTitle = req.pageTitle,
@@ -202,13 +210,14 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                             )
                             streamNow -> scope.launch {
                                 // Pressed before the right video was picked: pick it now (a moment at most).
-                                val chosen = order(pick ?: withTimeoutOrNull(5_000) { choose() })
-                                val name = quick?.title ?: req.pageTitle
+                                val chosen = (ranked ?: withTimeoutOrNull(5_000) { choose() })?.map { it.url }?.ifEmpty { null } ?: found
+                                val name = quick?.title ?: preview?.title ?: req.pageTitle
                                 start(
                                     NewJob(
                                         url = chosen.first(), quality = quality, origin = Origin.STREAM, referer = req.url,
                                         pageTitle = name, userAgent = req.userAgent, fallbacks = chosen.drop(1),
-                                        title = name, thumbnail = req.pageImage ?: quick?.image,
+                                        title = name, thumbnail = req.pageImage ?: quick?.image ?: preview?.thumbnail,
+                                        mediaReferer = MediaRequests.refererOf(chosen.first()),
                                     ),
                                 )
                             }
@@ -234,7 +243,7 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
 }
 
 @Composable
-private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, streamNow: Boolean, streamSeconds: Double?, photos: Instagram.Post?) {
+private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, streamNow: Boolean, streamSeconds: Double?, photos: Instagram.Post?, ordinary: Boolean, found: List<String>) {
     val colors = MaterialTheme.colorScheme
     val p = (info as? InfoState.Ready)?.preview
     // While yt-dlp is still looking, the page's own title and picture stand in.
@@ -250,6 +259,12 @@ private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, s
                     listOfNotNull(photos.owner?.let { "@$it" }, photos.summary).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall, color = colors.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 3.dp),
+                )
+            } else if (ordinary && !streamNow && info !is InfoState.Ready) {
+                Text(
+                    if (info is InfoState.Loading) "이 페이지에서 영상을 찾고 있어요."
+                    else "아직 영상을 못 찾았어요. 이 창을 닫고 영상을 재생하면 파란 버튼이 켜져요.",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 3.dp),
                 )
             } else when (info) {
                 InfoState.Loading -> if (streamNow) {
@@ -271,7 +286,8 @@ private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, s
                     }
                 }
                 is InfoState.Failed -> Text(
-                    if (req.found.isNotEmpty()) "[다운로드]를 누르면 이 페이지가 재생한 영상으로 받아요."
+                    if (streamNow) "페이지에서 재생된 영상을 바로 받을 수 있어요"
+                    else if (found.isNotEmpty()) "[다운로드]를 누르면 이 페이지가 재생한 영상으로 받아요."
                     else "바로 받을 영상을 못 찾았어요. 영상을 한 번 재생한 뒤 다시 눌러 보거나, 그래도 [다운로드]를 눌러 보세요.",
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, modifier = Modifier.padding(top = 3.dp),
                 )

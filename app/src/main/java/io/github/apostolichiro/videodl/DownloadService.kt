@@ -17,6 +17,7 @@ import io.github.apostolichiro.videodl.engine.Errors
 import io.github.apostolichiro.videodl.engine.Event
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.Links
+import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.fixableByUpdate
 import io.github.apostolichiro.videodl.engine.needsLogin
 import kotlinx.coroutines.CoroutineScope
@@ -117,8 +118,10 @@ class DownloadService : Service() {
                 fail(id, "다운로드 엔진을 준비하지 못했어요. 앱을 다시 설치해 보세요.", e.message)
                 return
             }
-            // Sites change all the time, so a yt-dlp from the last day is worth a short wait.
-            if (Store.engineVersion == null || System.currentTimeMillis() - Store.engineCheckedAt > DAY) {
+            // Sites change all the time, so a yt-dlp from the last day is worth a short wait (a stream the browser
+            // caught doesn't need yt-dlp).
+            val stale = Store.engineVersion == null || System.currentTimeMillis() - Store.engineCheckedAt > DAY
+            if (stale && job.origin != Origin.STREAM) {
                 Store.update(id) { it.copy(step = "UPDATING") }
                 notifyProgress(force = true)
                 App.updateEngine(this, DAY)
@@ -137,7 +140,7 @@ class DownloadService : Service() {
                 url = job.url,
                 quality = job.quality,
                 cookies = firstCookies,
-                referer = job.referer,
+                referer = if (job.origin == Origin.STREAM) job.mediaReferer ?: job.referer else job.referer,
                 userAgent = if (youtube) null else job.userAgent,
                 outName = when (job.origin) {
                     Origin.SITE -> job.pageTitle?.substringBeforeLast('.')
@@ -158,6 +161,7 @@ class DownloadService : Service() {
             // A stream the browser saw a page play is first fetched the way the browser fetched it (some sites
             // refuse yt-dlp's requests); yt-dlp is the backup. Everything else goes to yt-dlp first.
             val directTried = mutableSetOf<String>()
+            var directError: String? = null
             var outcome = Engine.Outcome(emptyList(), "not started", false, null, false)
             // Instagram posts with photos: yt-dlp only does videos, so the post is read and fetched here.
             val instagram = job.origin != Origin.STREAM && job.origin != Origin.SITE && Instagram.shortcode(job.url) != null
@@ -173,8 +177,11 @@ class DownloadService : Service() {
             }
             if (job.origin == Origin.STREAM) {
                 if (!job.resume) work.deleteRecursively()
-                directTried += job.url
-                outcome = runDirect(job, job.url, work)
+                // The chosen stream, then the same video's other addresses; yt-dlp only when none of them works.
+                val streams = (listOf(job.url) + job.fallbacks.filter { Sniff.kind(it) == 2 }).distinct()
+                directTried += streams
+                outcome = runDirect(job, streams, work)
+                directError = outcome.error
             }
             var attempts = 0
             if (outcome.files.isEmpty() && !outcome.cancelled && !isCancelled(id)) {
@@ -234,7 +241,7 @@ class DownloadService : Service() {
             if (outcome.files.isEmpty() && !outcome.cancelled && !isCancelled(id)) {
                 for (stream in job.fallbacks) {
                     if (!directTried.add(stream)) continue
-                    val o = runDirect(job, stream, work)
+                    val o = runDirect(job, listOf(stream), work)
                     if (o.files.isNotEmpty() || o.cancelled || isCancelled(id)) {
                         outcome = o
                         break
@@ -248,7 +255,10 @@ class DownloadService : Service() {
             }
             if (outcome.cancelled || isCancelled(id)) return markCancelled(id)
             if (outcome.files.isEmpty()) {
-                fail(id, Errors.korean(outcome.error), outcome.log?.takeLast(6000))
+                // For a stream the browser played, why that failed says more than what yt-dlp made of it afterwards.
+                val direct = directError
+                if (direct != null) fail(id, Errors.korean(direct), "direct: $direct\n\n" + (outcome.log ?: "").takeLast(6000))
+                else fail(id, Errors.korean(outcome.error), outcome.log?.takeLast(6000))
                 return
             }
 
@@ -322,13 +332,7 @@ class DownloadService : Service() {
         val title = post.title ?: "인스타그램 게시물"
         Store.update(id) { it.copy(status = Status.DOWNLOADING, title = it.title ?: title, thumbnail = it.thumbnail ?: post.cover, step = null, progress = 0f) }
         notifyProgress(force = true)
-        val headers = Direct.Headers(job.userAgent, "https://www.instagram.com/", null) { u ->
-            try {
-                android.webkit.CookieManager.getInstance().getCookie(u)
-            } catch (_: Exception) {
-                null
-            }
-        }
+        val headers = Direct.Headers(job.userAgent, "https://www.instagram.com/", null, MediaRequests::cookie)
         val files = mutableListOf<File>()
         return try {
             post.items.forEachIndexed { i, item ->
@@ -353,23 +357,15 @@ class DownloadService : Service() {
         }
     }
 
-    /** Fetches [url] like the in-app browser did (its cookies, User-Agent, the page as Referer/Origin). */
-    private fun runDirect(job: Job, url: String, work: File): Engine.Outcome {
+    /** Fetches the first of [urls] that works, asking like the in-app browser did (its cookies, User-Agent, Referer, Origin). */
+    private fun runDirect(job: Job, urls: List<String>, work: File): Engine.Outcome {
         val id = job.id
         Store.update(id) { it.copy(status = Status.DOWNLOADING, step = null, progress = null, speed = null, etaSec = null) }
         notifyProgress(force = true)
-        val page = job.referer
-        val origin = page?.let { Regex("""^https?://[^/?#]+""", RegexOption.IGNORE_CASE).find(it)?.value }
-        val headers = Direct.Headers(job.userAgent, page, origin) { u ->
-            try {
-                android.webkit.CookieManager.getInstance().getCookie(u)
-            } catch (_: Exception) {
-                null
-            }
-        }
+        val sources = urls.map { MediaRequests.source(it, job.referer, job.userAgent, job.mediaReferer) }
         return try {
-            val f = Direct.download(
-                this, url, headers, File(work, "direct"), job.pageTitle ?: job.title ?: "video",
+            val f = Direct.downloadFirst(
+                this, sources, File(work, "direct"), job.pageTitle ?: job.title ?: "video",
                 stopped = { isCancelled(id) },
             ) { done, total, fraction, speed ->
                 Store.update(id) {
@@ -384,7 +380,6 @@ class DownloadService : Service() {
         } catch (e: Direct.Stopped) {
             Engine.Outcome(emptyList(), null, true, null, true)
         } catch (e: Exception) {
-            android.util.Log.w("VideoDl", "direct download of $url failed", e)
             Engine.Outcome(emptyList(), e.message ?: e.toString(), false, "direct: $e", false)
         }
     }

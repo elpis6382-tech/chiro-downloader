@@ -49,6 +49,21 @@ object Web {
     fun pretty(url: String): String =
         url.removePrefix("https://").removePrefix("http://").removePrefix("www.").removePrefix("m.").trimEnd('/')
 
+    private val videoSites = listOf(
+        "youtube.com", "youtu.be", "instagram.com", "tiktok.com", "x.com", "twitter.com", "facebook.com", "fb.watch", "tv.naver.com",
+        "chzzk.naver.com", "vimeo.com", "dailymotion.com", "dai.ly", "twitch.tv", "reddit.com", "bilibili.com", "sooplive.co.kr",
+        "afreecatv.com", "threads.net", "threads.com", "pinterest.com", "pin.it",
+    )
+
+    /**
+     * Big sites the download engine knows well. Their pages carry the addresses of many videos (a whole timeline),
+     * so what is only written in them says nothing about the video being watched.
+     */
+    fun isVideoSite(url: String): Boolean {
+        val host = Links.host(url).lowercase().substringBefore(':')
+        return videoSites.any { host == it || host.endsWith(".$it") }
+    }
+
     /** Address of a page with one video on it, where looking it up ahead of time is worth it. */
     fun isVideoPage(url: String): Boolean {
         val m = Regex("""^https?://([^/?#]+)([^?#]*)(\?[^#]*)?""", RegexOption.IGNORE_CASE).find(url) ?: return false

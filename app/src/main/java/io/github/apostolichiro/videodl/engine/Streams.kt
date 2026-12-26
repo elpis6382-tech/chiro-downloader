@@ -1,6 +1,5 @@
 package io.github.apostolichiro.videodl.engine
 
-import java.net.HttpURLConnection
 import java.net.URL
 
 /**
@@ -129,8 +128,14 @@ object Streams {
      * wins, so the best quality is downloaded and not the one that happened to play.
      * [get] fetches a playlist's text (null when it can't be read). Falls back to the first stream.
      */
-    fun pick(streams: List<String>, get: (String) -> String?): Pick? {
-        if (streams.isEmpty()) return null
+    fun pick(streams: List<String>, get: (String) -> String?): Pick? = rank(streams, get).firstOrNull()
+
+    /**
+     * [pick]'s choice first, then what may stand in for it: streams just as long (the same video's other
+     * addresses) or whose length can't be read. Shorter ones are other videos and are left out.
+     */
+    fun rank(streams: List<String>, get: (String) -> String?): List<Pick> {
+        if (streams.isEmpty()) return emptyList()
         // Newest first; the list of qualities is loaded before anything it lists, so the oldest are looked at too.
         val lists = mutableSetOf<String>()
         val measured = (streams.take(6) + streams.filter { Sniff.kind(it) == 2 }.takeLast(2)).distinct().map { s ->
@@ -145,44 +150,12 @@ object Streams {
         }
         val real = measured.filterNot { looksLikeExtra(it.url) }.ifEmpty { measured }
         val longest = real.maxOfOrNull { it.seconds ?: 0.0 } ?: 0.0
-        return real.filter { it.seconds != null && it.seconds >= longest - SAME_LENGTH }
-            .maxWithOrNull(compareBy<Pick>({ it.height ?: 0 }, { it.url in lists })) ?: real.first()
+        val same = real.filter { it.seconds != null && it.seconds >= longest - SAME_LENGTH }
+            .sortedWith(compareByDescending<Pick> { it.height ?: 0 }.thenByDescending { it.url in lists })
+        if (same.isEmpty()) return real
+        return same + real.filter { it.seconds == null && Sniff.kind(it.url) == 2 }
     }
 
     /** Qualities of one video can differ this much in length (seconds). */
     private const val SAME_LENGTH = 3.0
-
-    /** Plain HTTP fetch of a playlist with the page's headers (and cookies, when given). */
-    fun fetchText(url: String, referer: String?, userAgent: String?, cookie: String?): String? = try {
-        val c = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 5_000
-            readTimeout = 6_000
-            instanceFollowRedirects = true
-            userAgent?.let { setRequestProperty("User-Agent", it) }
-            referer?.let { setRequestProperty("Referer", it) }
-            cookie?.let { setRequestProperty("Cookie", it) }
-        }
-        try {
-            if (c.responseCode !in 200..299) null
-            else c.inputStream.use { s ->
-                val b = s.readNBytesCompat(2 shl 20)
-                String(b, Charsets.UTF_8).takeIf { it.trimStart().startsWith("#EXTM3U") }
-            }
-        } finally {
-            c.disconnect()
-        }
-    } catch (_: Exception) {
-        null
-    }
-
-    private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        val buf = ByteArray(16 * 1024)
-        while (out.size() < limit) {
-            val n = read(buf)
-            if (n < 0) break
-            out.write(buf, 0, n)
-        }
-        return out.toByteArray()
-    }
 }

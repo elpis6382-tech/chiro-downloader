@@ -323,7 +323,7 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
                     openSheet(
                         SheetRequest(
                             url = url, origin = Origin.BROWSER, pageTitle = title.ifBlank { null }, referer = url,
-                            userAgent = tab.view?.settings?.userAgentString, found = found, info = tab.info,
+                            userAgent = tab.view?.settings?.userAgentString, found = found, live = tab.found, info = tab.info,
                             pageImage = tab.pageImage.value,
                         ),
                     )

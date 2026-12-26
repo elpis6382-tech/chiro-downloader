@@ -44,6 +44,8 @@ data class NewJob(
     /** Known from the preview, so the list looks right before the download starts. */
     val title: String? = null,
     val thumbnail: String? = null,
+    /** The Referer the browser sent for the stream (often a player's frame, not the page). */
+    val mediaReferer: String? = null,
 )
 
 data class Job(
@@ -75,6 +77,7 @@ data class Job(
     val totalBytes: Long? = null,
     /** Paused part-way: the pieces already downloaded are kept and used when it goes on. */
     val resume: Boolean = false,
+    val mediaReferer: String? = null,
 )
 
 /** What the app knows about a link before downloading it (title, picture, sizes). */
@@ -93,6 +96,8 @@ data class SheetRequest(
     val userAgent: String? = null,
     /** Video streams the page played (browser only). */
     val found: List<String> = emptyList(),
+    /** The same, still growing while the sheet is open (a stream that only turns up a moment later). */
+    val live: StateFlow<List<String>>? = null,
     /** A lookup the browser already started for this page. */
     val info: StateFlow<InfoState?>? = null,
     /** The page's own picture (og:image), shown until the lookup is done. */
@@ -225,7 +230,7 @@ object Store {
         val job = Job(
             id = UUID.randomUUID().toString(), url = n.url, quality = n.quality, createdAt = System.currentTimeMillis(),
             origin = n.origin, referer = n.referer, pageTitle = n.pageTitle, userAgent = n.userAgent, fallbacks = n.fallbacks,
-            title = n.title ?: n.pageTitle, thumbnail = n.thumbnail,
+            title = n.title ?: n.pageTitle, thumbnail = n.thumbnail, mediaReferer = n.mediaReferer,
         )
         _jobs.update { listOf(job) + it }
         save()
@@ -318,6 +323,7 @@ object Store {
         put("origin", origin.name); referer?.let { put("referer", it) }; pageTitle?.let { put("pageTitle", it) }
         userAgent?.let { put("userAgent", it) }
         thumbnail?.let { put("thumbnail", it) }
+        mediaReferer?.let { put("mediaReferer", it) }
         doneBytes?.let { put("doneBytes", it) }
         totalBytes?.let { put("totalBytes", it) }
         progress?.let { put("progress", it.toDouble()) }
@@ -349,6 +355,7 @@ object Store {
             totalBytes = if (has("totalBytes")) optLong("totalBytes") else null,
             progress = if (has("progress")) optDouble("progress").toFloat() else null,
             resume = optBoolean("resume", false),
+            mediaReferer = optString("mediaReferer").ifEmpty { null },
         )
     } catch (_: Exception) {
         null

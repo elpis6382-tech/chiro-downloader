@@ -87,6 +87,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Reads along with what pages in the browser fetch (scripts that run before the page's own).
+    implementation("androidx.webkit:webkit:1.12.1")
     // The app's own video player.
     implementation("androidx.media3:media3-exoplayer:1.4.1")
 

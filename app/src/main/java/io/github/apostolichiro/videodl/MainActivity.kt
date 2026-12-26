@@ -34,6 +34,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Quality
+import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.ui.AppActions
 import io.github.apostolichiro.videodl.ui.AppRoot
 import io.github.apostolichiro.videodl.ui.VideoDlTheme
@@ -312,6 +313,11 @@ class MainActivity : ComponentActivity(), FullscreenHost {
     private fun onSiteDownload(url: String, userAgent: String, disposition: String?, mime: String?, page: String?) {
         if (url.startsWith("blob:") || url.startsWith("data:")) {
             Store.notice.value = "이 사이트의 다운로드 방식은 아직 지원하지 않아요. 파란 다운로드 버튼을 눌러 보세요."
+            return
+        }
+        if (disposition.isNullOrBlank() && Sniff.isPage(url)) {
+            // The page around a player, not the video itself.
+            Store.notice.value = "이건 영상 파일이 아니에요. 영상을 재생한 뒤 파란 다운로드 버튼을 눌러 주세요."
             return
         }
         val name = URLUtil.guessFileName(url, disposition, mime)

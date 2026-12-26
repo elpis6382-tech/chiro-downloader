@@ -172,7 +172,8 @@ object Engine {
                     onEvent(ev)
                 }
             }
-            Outcome(readList(list), null, false, null, started)
+            val files = readList(list)
+            Outcome(files, if (files.isEmpty()) "the downloaded file is empty" else null, false, null, started)
         } catch (e: YoutubeDL.CanceledException) {
             Outcome(emptyList(), null, true, null, started)
         } catch (e: YoutubeDLException) {
@@ -394,7 +395,7 @@ object Engine {
 
     private fun readList(list: File): List<File> =
         if (!list.isFile) emptyList()
-        else list.readLines().map { it.trim() }.filter { it.isNotEmpty() }.map { File(it) }.filter { it.isFile }.distinct()
+        else list.readLines().map { it.trim() }.filter { it.isNotEmpty() }.map { File(it) }.filter { it.isFile && it.length() > 0 }.distinct()
 
     private fun open(url: String): HttpURLConnection = (URL(url).openConnection() as HttpURLConnection).apply {
         connectTimeout = 15_000

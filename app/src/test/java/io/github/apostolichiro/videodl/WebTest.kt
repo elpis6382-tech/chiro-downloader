@@ -41,6 +41,15 @@ class WebTest {
     }
 
     @Test
+    fun knowsTheBigVideoSites() {
+        assertTrue(Web.isVideoSite("https://x.com/home"))
+        assertTrue(Web.isVideoSite("https://m.youtube.com/"))
+        assertFalse(Web.isVideoSite("https://netflix.com/"))
+        assertFalse(Web.isVideoSite("https://example-site.tv/?_Action=items&items_id=1"))
+        assertFalse(Web.isVideoPage("https://example-site.tv/?_Action=items&items_id=1"))
+    }
+
+    @Test
     fun blocksAdNetworksButNotOrdinarySites() {
         assertTrue(AdBlock.blocks("pagead2.googlesyndication.com"))
         assertTrue(AdBlock.blocks("securepubads.g.doubleclick.net"))

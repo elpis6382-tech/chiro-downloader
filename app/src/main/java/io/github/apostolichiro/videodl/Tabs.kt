@@ -18,9 +18,12 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import io.github.apostolichiro.videodl.engine.AdBlock
 import io.github.apostolichiro.videodl.engine.Instagram
 import io.github.apostolichiro.videodl.engine.Links
+import io.github.apostolichiro.videodl.engine.PageStreams
 import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.CoroutineScope
@@ -63,8 +66,9 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     private var lookup: Job? = null
     private var postLookup: Job? = null
     private var streamScan: Job? = null
-    /** Those of [found] that are only written in the page, not seen playing. */
-    private var written: Set<String> = emptySet()
+    /** What [found] is made of: what the page was seen loading (newest first), and streams only written in it. */
+    private var played: List<String> = emptyList()
+    private var written: List<String> = emptyList()
     /** The streams of the page before, on sites that change pages without reloading: they aren't this page's. */
     private var previous: Set<String> = emptySet()
     private val streamLock = Any()
@@ -141,58 +145,72 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     /** A new page is loading: what the one before it had is gone. */
     internal fun onNewPage() {
         streamScan?.cancel()
-        previous = emptySet()
         synchronized(streamLock) {
-            written = emptySet()
-            found.value = emptyList()
+            previous = emptySet()
+            forgetStreams()
         }
     }
 
-    /** The page asked for [u] (called from the WebView's own threads). */
-    internal fun onRequest(u: String) {
+    private fun forgetStreams() {
+        played = emptyList()
+        written = emptyList()
+        found.value = emptyList()
+    }
+
+    /** The page asked for [u] with [headers] (called from the WebView's own threads). */
+    internal fun onRequest(u: String, headers: Map<String, String>) {
         if (Sniff.kind(u) == null) return
-        synchronized(streamLock) {
-            found.update { Sniff.addPlayed(it, written, u) }
-            // The rest of what the player loads (the same video's other qualities) must not push this one out.
-            if (Sniff.isReal(u)) written = emptySet()
-        }
+        MediaRequests.note(u, headers)
+        onPlayed(u)
+    }
+
+    private fun onPlayed(u: String) = synchronized(streamLock) {
+        played = Sniff.add(played, u)
+        found.value = Sniff.merge(played, written)
     }
 
     /**
      * Looks for HLS streams in the page itself: what it already loaded (a request can slip by while the page is
      * still starting) and addresses written in it before anything plays. Players are often set up a moment
-     * after the page is done, so it looks a few more times until there is a stream. Sites yt-dlp knows don't need it.
+     * after the page is done, so it looks a few more times until there is a stream.
      */
     internal fun findStreams(firstDelayMs: Long = 0) {
         streamScan?.cancel()
-        if (isHome || Web.isVideoPage(url.value)) return
+        if (isHome || Web.isVideoSite(url.value)) return
         streamScan = owner.scope.launch {
             for (wait in longArrayOf(firstDelayMs, 2_000, 3_000, 5_000, 10_000, 20_000)) {
                 delay(wait)
                 if (Sniff.hasStream(found.value)) return@launch
                 val v = view ?: return@launch
-                v.evaluateJavascript(STREAMS_JS) { r -> if (view === v) onStreams(r) }
+                v.evaluateJavascript(PageStreams.SCAN) { r -> if (view === v) onPageStreams(r, scan = true) }
             }
         }
     }
 
-    private fun onStreams(result: String?) {
+    /**
+     * Streams [PageStreams] found: in the page as it is now ([scan]), or in something it just fetched or played,
+     * which on sites that build their pages from data is the only place the address ever shows up.
+     */
+    internal fun onPageStreams(result: String?, scan: Boolean) {
         try {
             if (result == null || result == "null") return
             val o = org.json.JSONObject(result)
+            val page = o.getString("page")
             // The answer of a page that was left in the meantime.
-            if (Links.normalize(o.getString("page")) != Links.normalize(url.value)) return
+            if (scan && Links.normalize(page) != Links.normalize(url.value)) return
             fun list(name: String): List<String> {
                 val a = o.getJSONArray(name)
-                return (0 until a.length()).map { a.getString(it) }
-                    .filterNot { Sniff.clean(it) in previous || AdBlock.blocks(android.net.Uri.parse(it).host ?: "") }
+                return (0 until a.length()).map { a.getString(it) }.filter {
+                    Sniff.kind(it) == 2 && !(scan && Sniff.clean(it) in previous) && !AdBlock.blocks(android.net.Uri.parse(it).host ?: "")
+                }
             }
-            list("loaded").forEach { onRequest(it) }
-            val inPage = list("written")
-            synchronized(streamLock) {
-                val before = found.value
-                found.value = Sniff.addWritten(before, inPage)
-                written = written + (found.value - before.toSet())
+            val loaded = list("loaded")
+            val inPage = if (Web.isVideoSite(url.value)) emptyList() else list("written")
+            (loaded + inPage).forEach { MediaRequests.noteFoundIn(it, page) }
+            loaded.forEach { onPlayed(it) }
+            if (inPage.isNotEmpty()) synchronized(streamLock) {
+                written = (written + inPage.map(Sniff::clean)).distinct().take(24)
+                found.value = Sniff.merge(played, written)
             }
         } catch (_: Exception) {
         }
@@ -209,9 +227,8 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         if (key == lookedUp) return
         // Another page (also when a site changes pages without reloading): the videos seen so far were the old page's.
         if (lookedUp != null) synchronized(streamLock) {
-            previous = previous + found.value
-            written = emptySet()
-            found.value = emptyList()
+            previous = previous + played + written
+            forgetStreams()
         }
         lookedUp = key
         if (owner.current.value === this) owner.barHidden.value = false
@@ -274,51 +291,6 @@ private const val META_JS =
     "(function(){var q=function(n){var e=document.querySelector('meta[property=\"'+n+'\"],meta[name=\"'+n+'\"]');" +
         "return e&&e.content?e.content:null};var u=q('og:image')||q('twitter:image');" +
         "return u?new URL(u,location.href).href:null})()"
-
-/**
- * The .m3u8 addresses on a page (and in its frames, where the browser allows it): "loaded" by its player, and
- * "written" in its HTML or scripts. Walks outwards from each ".m3u8" instead of using one big pattern, which
- * would take very long on pages with large pictures inside their HTML.
- */
-private const val STREAMS_JS = """(function(){
-  var loaded = [], written = [];
-  function add(list, u, base) {
-    try { u = new URL(u, base).href; } catch (e) { return; }
-    if (/^https?:.*\.m3u8/i.test(u) && list.indexOf(u) < 0 && list.length < 12) list.push(u);
-  }
-  // [t] is the text around a ".m3u8" and [end] where that starts in it. The address can be inside another one
-  // (player.html?file=https%3A%2F%2F...) or behind a label ([1080p]https://...).
-  function addText(t, end, base) {
-    var head = t.slice(0, end), i = head.search(/https?%3A%2F%2F(?!.*https?%3A)/i);
-    if (i >= 0) {
-      try { t = decodeURIComponent(t.slice(i).split('&')[0]); } catch (e) { return; }
-    } else if ((i = head.search(/https?:\/\/(?!.*https?:\/\/)/i)) > 0) {
-      t = t.slice(i);
-    } else if (head.indexOf('?') >= 0 || /^[\w-]+=/.test(head)) {
-      t = t.slice(head.lastIndexOf('=') + 1);
-    }
-    add(written, t, base);
-  }
-  function scan(d, w, depth) {
-    var base = d.baseURI;
-    try { w.performance.getEntriesByType('resource').forEach(function(e) { if (/\.m3u8/i.test(e.name)) add(loaded, e.name, base); }); } catch (e) {}
-    d.querySelectorAll('video,source').forEach(function(m) { var s = m.currentSrc || m.src; if (s && /\.m3u8/i.test(s)) add(loaded, s, base); });
-    var h = d.documentElement ? d.documentElement.outerHTML : '';
-    if (/\.m3u8/i.test(h)) {
-      h = h.replace(/\\u002f/gi, '/').replace(/\\\//g, '/').replace(/\\u0026/gi, '&').replace(/&amp;/g, '&').replace(/&quot;/g, '"');
-      var stop = /[\s"'<>()`\\]/, at = /\.m3u8/gi, m;
-      while ((m = at.exec(h)) && written.length < 12) {
-        var a = m.index, b = m.index + 5;
-        while (a > 0 && m.index - a < 2000 && !stop.test(h[a - 1])) a--;
-        if (/^(\?|%3F)/i.test(h.substr(b, 3))) while (b < h.length && b - m.index < 2000 && !stop.test(h[b])) b++;
-        addText(h.slice(a, b), m.index - a, base);
-      }
-    }
-    if (depth < 2) d.querySelectorAll('iframe').forEach(function(f) { try { if (f.contentDocument) scan(f.contentDocument, f.contentWindow, depth + 1); } catch (e) {} });
-  }
-  scan(document, window, 0);
-  return {page: location.href, loaded: loaded, written: written};
-})()"""
 
 /** The app's browser: any number of tabs, one in front. */
 @SuppressLint("SetJavaScriptEnabled")
@@ -457,6 +429,15 @@ class Tabs(
         settings.userAgentString = settings.userAgentString.replace("; wv", "")
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        // Listens along with what pages fetch and play, from before their own scripts run (also inside frames).
+        try {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addWebMessageListener(this, PageStreams.LISTENER, setOf("*")) { _, message, _, _, _ -> tab.onPageStreams(message.data, scan = false) }
+                WebViewCompat.addDocumentStartJavaScript(this, PageStreams.HOOK, setOf("*"))
+            }
+        } catch (_: Exception) {
+            // The browser works without it; streams are still seen when they play.
+        }
 
         // Which way the finger drags (pages often scroll inside their own boxes, so the WebView's own scroll
         // position can't tell): up hides the bar below, down brings it back. The touch still goes to the page.
@@ -530,7 +511,7 @@ class Tabs(
                 if (host != null && !request.isForMainFrame && Store.adBlock && AdBlock.blocks(host)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
-                tab.onRequest(u.toString())
+                tab.onRequest(u.toString(), request.requestHeaders ?: emptyMap())
                 return null
             }
         }
