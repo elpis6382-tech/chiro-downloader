@@ -1,12 +1,15 @@
 package io.github.apostolichiro.videodl
 
 import io.github.apostolichiro.videodl.engine.Direct
+import io.github.apostolichiro.videodl.engine.Errors
 import io.github.apostolichiro.videodl.engine.LineMessage
 import io.github.apostolichiro.videodl.engine.PageData
+import io.github.apostolichiro.videodl.engine.PageStreams
 import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.Streams
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PageDataTest {
@@ -116,5 +119,22 @@ class PageDataTest {
         assertNull(LineMessage.read(byteArrayOf(0, 0)))
         assertNull(LineMessage.read(byteArrayOf(127, 0, 0, 0, 1)))
         assertNull(LineMessage.read("not from the hook".toByteArray()))
+        assertEquals(false, r.kept || r.itself)
+        val kept = LineMessage.of(org.json.JSONObject("""{"id":8,"status":200,"kept":1}"""), body)
+        assertEquals(true, kept.kept)
+        assertEquals(true, LineMessage.of(org.json.JSONObject("""{"id":9,"status":200,"itself":1}"""), body).itself)
+    }
+
+    @Test
+    fun aPageOutOfSightKeepsMoreAndOnlyTheBest() {
+        assertTrue("alone = true" in PageStreams.HOOK_ALONE)
+        assertTrue("alone = false" in PageStreams.HOOK && "alone = true" !in PageStreams.HOOK)
+    }
+
+    @Test
+    fun saysWhenEveryWayWasRefused() {
+        val refused = Errors.korean("페이지: browser: TypeError: Failed to fetch / 영상 서버 주소: HTTP Error 403")
+        assertTrue("403" in refused)
+        assertTrue("[복사]" in Errors.korean("페이지: browser: TypeError: Failed to fetch / 영상 서버 주소: browser: 답을 읽지 못함"))
     }
 }

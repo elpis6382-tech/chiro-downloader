@@ -48,7 +48,25 @@ object MediaRequests {
 
     /** The page's player asked for [url] and got the list [text] from [from]. */
     fun notePlaylist(url: String, from: String, text: String) {
-        synchronized(seen) { lists[Sniff.clean(url)] = Direct.Got(text.toByteArray(), from.ifEmpty { url }) }
+        synchronized(seen) {
+            lists[Sniff.clean(url)] = Direct.Got(text.toByteArray(), from.ifEmpty { url })
+            playedBy[Sniff.clean(url)] = false
+        }
+    }
+
+    private val playedBy = object : LinkedHashMap<String, Boolean>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?) = size > 200
+    }
+
+    /** The browser plays the stream [url] all by itself ([itself]), or a player in the page asked for it. */
+    fun notePlayer(url: String, itself: Boolean) {
+        synchronized(seen) { playedBy[Sniff.clean(url)] = itself }
+    }
+
+    /** Null when it hasn't been seen playing. The browser asks for any media with a Range, a player's script asks for a list without one. */
+    private fun playsItself(url: String): Boolean? = synchronized(seen) {
+        val u = Sniff.clean(url)
+        playedBy[u] ?: if (u in lists) false else seen[u]?.headers?.takeIf { it.isNotEmpty() }?.keys?.any { it.equals("Range", true) }?.takeIf { it }
     }
 
     /** What the page's player itself added to its request for [url], like a token. */
@@ -63,9 +81,10 @@ object MediaRequests {
      * How to ask for [url]: exactly like the browser did, and when that is refused, with the whole page address and
      * the page's own cookies, and at last without an Origin (a video tag, unlike a script, sends none).
      * [referer]: what the browser sent, remembered with the download for after a restart. Servers that turn the app
-     * away are asked through the page's browser; with [app] the page may be opened again for that.
+     * away are asked through the page's browser; with [app] the page may be opened again for that, and [withPlayer]
+     * also to take what its player receives.
      */
-    fun source(url: String, page: String?, userAgent: String?, referer: String? = null, app: Context? = null): Direct.Source {
+    fun source(url: String, page: String?, userAgent: String?, referer: String? = null, app: Context? = null, withPlayer: Boolean = false): Direct.Source {
         val s = synchronized(seen) { seen[Sniff.clean(url)] }
         val sent = s?.headers ?: emptyMap()
         val ref = s?.referer ?: referer ?: page
@@ -77,7 +96,8 @@ object MediaRequests {
         val noOrigin = Direct.Headers("Origin 없이", userAgent, ref, ::cookie, sent = sent, sentTo = url, wholeReferer = whole, sendOrigin = false, jar = jar)
         return Direct.Source(
             url, listOf(like, withPage, noOrigin), (s?.via ?: Via.PLAYED).label,
-            browser = BrowserLine.Line(app, page, url), browserFirst = Direct.hostOf(url) in Store.browserHosts,
+            browser = BrowserLine.Line(app, page, url) { Direct.movedTo(it, like) }, browserFirst = Direct.hostOf(url) in Store.browserHosts,
+            player = app?.takeIf { withPlayer }?.let { BrowserLine.Player(it, page) }, itself = playsItself(url),
             seen = { u -> synchronized(seen) { lists[Sniff.clean(u)] } },
         )
     }

@@ -44,6 +44,12 @@ object PageStreams {
   }
 """
 
+    /**
+     * [HOOK] for a page opened out of sight only to get its video: more is kept, and the player is only offered the
+     * best quality.
+     */
+    val HOOK_ALONE by lazy { HOOK.replace("alone = false, KEEP = 40000000", "alone = true, KEEP = 150000000") }
+
     /** Looks through the page as it is now, and its frames where the browser allows it. */
     const val SCAN = "(function(){" + FIND + """
   var loaded = [], written = [];
@@ -60,8 +66,13 @@ object PageStreams {
 
     /**
      * Runs in every page before its own scripts: reads along with the data the page fetches (the page gets its
-     * answers untouched, nothing is asked for twice) and notices players that start. When the app asks for an
-     * address ({id, url, credentials, headers, binary}), the page fetches it and answers as [LineMessage] says.
+     * answers untouched, nothing is asked for twice) and notices players that start. The pieces a page's own
+     * player received are kept for a while (the newest 40 MB of them).
+     *
+     * The app can ask ({id, binary, ...}, answered as [LineMessage] says) for
+     *  - {url, credentials, headers, policy}: a piece the player received already, or else the page fetches it;
+     *  - {play}: start the page's videos without sound, and say whether the browser plays them all by itself;
+     *  - {url, player}: only what the player itself receives. Its video is moved to where that piece belongs.
      * Stays out of login and "are you human" frames.
      */
     const val HOOK = "(function(){" + FIND + """
@@ -73,11 +84,89 @@ object PageStreams {
     what.me = me;
     try { out.postMessage(JSON.stringify(what)); } catch (e) {}
   }
-  function whole(u) { try { return new URL(u, document.baseURI).href; } catch (e) { return ''; } }
+  function whole(u, base) { try { return new URL(u, base || document.baseURI).href; } catch (e) { return ''; } }
+  // What the player received: the playlists by the address asked for, where each piece they list belongs (start and
+  // length in seconds), and the pieces themselves, oldest first.
+  var alone = false, KEEP = 40000000;
+  var lists = new Map(), listed = new Map(), kept = new Map(), size = 0, wants = [], timer = 0, arrived = 0;
+  function noteList(text, from, asked) {
+    var base = from || asked, at = 0, long = 0, master = /#EXT-X-STREAM-INF/i.test(text);
+    lists.set(asked, {text: text, url: base});
+    if (listed.size > 30000) listed.clear();
+    if (!master && !/#EXT-X-BYTERANGE/i.test(text)) text.split('\n').forEach(function(l) {
+      var m;
+      l = l.trim();
+      if (m = /^#EXTINF:\s*([\d.]+)/i.exec(l)) long = +m[1];
+      else if (/^#EXT-X-(KEY|MAP):/i.test(l)) { if (m = /URI="([^"]+)"/i.exec(l)) listed.set(whole(m[1], base), [0, 0]); }
+      else if (l && l[0] !== '#') { listed.set(whole(l, base), [at, long]); at += long; long = 0; }
+    });
+    serve();
+  }
+  function longOf(u) { var t = listed.get(u); return t ? t[1] : 0; }
+  function drop(u) {
+    var b = kept.get(u);
+    if (b) { size -= b.byteLength; kept.delete(u); }
+  }
+  // The player hands its own copy on (often to a worker, which leaves it empty), so this has to be another one.
+  function keep(u, bytes) {
+    if (!bytes || !bytes.byteLength || !listed.has(u)) return;
+    drop(u);
+    try { kept.set(u, bytes.slice(0)); } catch (e) { return; }
+    size += bytes.byteLength;
+    arrived = Date.now();
+    serve();
+    // Keys and the first part of fMP4 (no length of their own) are small, and needed until the end.
+    for (var k of Array.from(kept.keys())) if (size > KEEP && k !== u && longOf(k)) drop(k);
+  }
+  function isList(b) {
+    return b.byteLength > 7 && b.byteLength < 4000000 && /^(\xEF\xBB\xBF)?#EXTM3U/.test(String.fromCharCode.apply(null, new Uint8Array(b, 0, 10)));
+  }
+  function bytes(b, from, asked) {
+    if (isList(b)) look(new TextDecoder().decode(b), from, asked);
+    else keep(whole(asked), b);
+  }
+  // A list the player asked for, by its address or (every visit can have another token) by its name.
+  function listFor(u) {
+    if (lists.has(u)) return lists.get(u);
+    var name = u.split('?')[0], found = null;
+    lists.forEach(function(l, k) { if (k.split('?')[0] === name) found = l; });
+    return found;
+  }
+  function serve() {
+    wants = wants.filter(function(q) {
+      var u = whole(q.url), l = /\.m3u8|\/hls\//i.test(u) && !listed.has(u) ? listFor(u) : null, b = l ? new TextEncoder().encode(l.text).buffer : kept.get(u);
+      if (!b) return true;
+      reply(q, {status: 200, url: l ? l.url : u, kept: 1}, b);
+      if (!l && alone && longOf(u)) drop(u);
+      return false;
+    });
+    if (!wants.length) { clearInterval(timer); timer = 0; }
+  }
+  function videos() { return Array.from(document.querySelectorAll('video')); }
+  function byItself(v) { return /^https?:/i.test(v.currentSrc || v.src || ''); }
+  function start(v) {
+    try { v.muted = true; var p = v.play(); if (p) p.catch(function() {}); } catch (e) {}
+  }
+  // Moves the player's video to the first piece that is still missing, unless it is about to get there.
+  function drive() {
+    serve();
+    var next = null, v = videos().sort(function(a, b) { return (b.duration || 0) - (a.duration || 0); })[0];
+    wants.forEach(function(q) { var t = listed.get(whole(q.url)); if (t && t[1] && (!next || t[0] < next[0])) next = t; });
+    if (!v || !next) return;
+    if (v.paused) start(v);
+    if (next[0] < v.currentTime - 1 || next[0] > v.currentTime + 20 || Date.now() - arrived > 3000) {
+      arrived = Date.now();
+      try { v.currentTime = next[0] + Math.min(next[1] / 3, 1) + (Math.abs(v.currentTime - next[0]) < 1.5 ? next[1] / 3 : 0); } catch (e) {}
+    }
+  }
   function look(text, from, asked) {
     if (typeof text !== 'string' || text.length > 4000000) return;
     // A playlist only lists its own pieces: it goes to the app as it is, with where it came from.
-    if (/^\uFEFF?\s*#EXTM3U/.test(text)) return tell({playlist: text, from: from || '', asked: whole(asked || from)});
+    if (/^\uFEFF?\s*#EXTM3U/.test(text)) {
+      asked = whole(asked || from);
+      noteList(text, from, asked);
+      return tell({playlist: text, from: from || '', asked: asked});
+    }
     if (!/\.m3u8/i.test(text)) return;
     if (/^\uFEFF?\s*[\[{]/.test(text)) return tell({from: from || '', data: text});
     var list = [];
@@ -107,26 +196,81 @@ object PageStreams {
     }
   }
   if (get) out.onmessage = function(e) {
-    var q;
+    var q, b, o;
     try { q = JSON.parse(e.data); } catch (x) { return; }
-    if (!q || !q.id || !q.url) return;
-    get.call(window, q.url, {credentials: q.credentials, headers: q.headers || {}}).then(function(r) {
+    if (!q || !q.id) return;
+    if (q.play) {
+      videos().forEach(start);
+      return reply(q, {status: 200, itself: videos().some(byItself) ? 1 : 0}, null);
+    }
+    if (!q.url) return;
+    if (q.player) {
+      wants.push(q);
+      if (!timer) timer = setInterval(drive, 400);
+      return serve();
+    }
+    if (b = kept.get(whole(q.url))) return reply(q, {status: 200, url: whole(q.url), kept: 1}, b);
+    o = {credentials: q.credentials, headers: q.headers || {}};
+    if (q.policy) o.referrerPolicy = q.policy;
+    get.call(window, q.url, o).then(function(r) {
       return r.arrayBuffer().then(function(b) { reply(q, {status: r.status, url: r.url}, r.ok ? b : null); });
     }).catch(function(x) { reply(q, {status: 0, error: String(x)}, null); });
   };
+  // Of a list of qualities only the best one (chosen like the app does): that is then what the player gets.
+  function onlyBest(text) {
+    var best = null, top = [-1, -1], lines = text.split('\n');
+    lines.forEach(function(l, i) {
+      if (!/^\s*#EXT-X-STREAM-INF/i.test(l)) return;
+      var h = /RESOLUTION=\d+x(\d+)/.exec(l), w = /(?:[:,]|^)\s*BANDWIDTH=(\d+)/.exec(l), q = [h ? +h[1] : 0, w ? +w[1] : 0];
+      if (q[0] > top[0] || (q[0] === top[0] && q[1] > top[1])) { top = q; best = i; }
+    });
+    return best === null ? text : lines.filter(function(l, i) {
+      return i === best || i === best + 1 || !(/^\s*#EXT-X-(STREAM|I-FRAME-STREAM)-INF/i.test(l) || (l.trim() && l.trim()[0] !== '#'));
+    }).join('\n');
+  }
   if (get) window.fetch = function(what) {
     var answer = get.apply(this, arguments), asked = what && what.url || String(what);
     answer.then(function(r) {
       try {
-        var type = r.headers.get('content-type') || '', size = +r.headers.get('content-length') || 0;
-        if ((/json|text|javascript|mpegurl/i.test(type) || /\.m3u8/i.test(asked)) && !/event-stream|ndjson/i.test(type) && size < 5000000) r.clone().text().then(function(t) { look(t, r.url, asked); }, function() {});
+        var type = r.headers.get('content-type') || '', long = +r.headers.get('content-length') || 0;
+        if (/event-stream|ndjson/i.test(type)) return;
+        if (r.status === 200 && listed.has(whole(asked))) r.clone().arrayBuffer().then(function(b) { bytes(b, r.url, asked); }, function() {});
+        else if (long > 5000000) return;
+        else if (/json|text|javascript|mpegurl/i.test(type) || /\.m3u8/i.test(asked)) r.clone().text().then(function(t) { look(t, r.url, asked); }, function() {});
+        else if (/\/hls\//i.test(asked)) r.clone().arrayBuffer().then(function(b) { bytes(b, r.url, asked); }, function() {});
       } catch (e) {}
     }, function() {});
-    return answer;
+    if (!alone || !/\.m3u8|\/hls\//i.test(asked)) return answer;
+    return answer.then(function(r) {
+      return r.clone().text().then(function(t) {
+        if (!/#EXT-X-STREAM-INF/i.test(t)) return r;
+        var one = new Response(onlyBest(t), {status: r.status, headers: r.headers});
+        Object.defineProperty(one, 'url', {value: r.url});
+        return one;
+      });
+    });
   };
   var addresses = new WeakMap(), open = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, address) {
-    try { addresses.set(this, String(address)); } catch (e) {}
+    try {
+      addresses.set(this, String(address));
+      // First in line: the player's own listener may hand the bytes on, after which they are gone from here.
+      this.addEventListener('readystatechange', function() {
+        try {
+          if (this.readyState !== 4 || this.status !== 200) return;
+          var b = this.response, a = addresses.get(this), from = this.responseURL;
+          if (this.responseType === 'arraybuffer' && b) bytes(b, from, a);
+          else if (this.responseType === 'blob' && b && listed.has(whole(a))) b.arrayBuffer().then(function(b) { bytes(b, from, a); });
+        } catch (e) {}
+      });
+      if (alone) ['response', 'responseText'].forEach(function(n) {
+        var real = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, n).get;
+        Object.defineProperty(this, n, {configurable: true, get: function() {
+          var t = real.call(this);
+          return typeof t === 'string' && this.readyState === 4 && /^\uFEFF?\s*#EXTM3U/.test(t) && /#EXT-X-STREAM-INF/i.test(t) ? onlyBest(t) : t;
+        }});
+      }, this);
+    } catch (e) {}
     return open.apply(this, arguments);
   };
   var send = XMLHttpRequest.prototype.send;
@@ -134,8 +278,8 @@ object PageStreams {
     try {
       this.addEventListener('load', function() {
         try {
-          var t = this.responseType;
-          if (t === '' || t === 'text') look(this.responseText, this.responseURL, addresses.get(this));
+          var t = this.responseType, real = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText').get;
+          if (t === '' || t === 'text') look(real.call(this), this.responseURL, addresses.get(this));
           else if (t === 'json') look(JSON.stringify(this.response), this.responseURL);
         } catch (e) {}
       }, {once: true});
@@ -145,7 +289,7 @@ object PageStreams {
   document.addEventListener('playing', function(e) {
     var m = e.target, s = m && m.currentSrc, list = [];
     if (s && /\.m3u8/i.test(s)) add(list, s, document.baseURI);
-    tell({loaded: list, written: [], seconds: m && m.tagName === 'VIDEO' && isFinite(m.duration) ? m.duration : 0});
+    tell({loaded: list, itself: list.length, written: [], seconds: m && m.tagName === 'VIDEO' && isFinite(m.duration) ? m.duration : 0});
   }, true);
 })()"""
 }
