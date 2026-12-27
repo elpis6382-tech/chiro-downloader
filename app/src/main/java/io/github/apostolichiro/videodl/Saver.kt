@@ -74,6 +74,16 @@ object Saver {
         return SavedFile(uri.toString(), finalName, mime, size)
     }
 
+    /** Gives a saved file another name. Returns the one it really got, or null when it can't be renamed. */
+    fun rename(ctx: Context, uri: String, name: String): String? = try {
+        val u = Uri.parse(uri)
+        val n = ctx.contentResolver.update(u, ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, name) }, null, null)
+        if (n <= 0) null else ctx.contentResolver.query(u, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: name
+    } catch (_: Exception) {
+        null
+    }
+
     fun exists(ctx: Context, uri: String): Boolean = try {
         ctx.contentResolver.openFileDescriptor(Uri.parse(uri), "r")?.use { true } ?: false
     } catch (_: Exception) {

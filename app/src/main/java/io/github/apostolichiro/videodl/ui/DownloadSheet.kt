@@ -68,6 +68,7 @@ import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Quality
 import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.Streams
+import io.github.apostolichiro.videodl.engine.Titles
 import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -108,7 +109,7 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     val streamNow = ordinary && (Sniff.hasStream(found) || (preview == null && found.isNotEmpty()))
     // Of the videos the page played, the one that is the page's own (the one its address names or the longest; not an ad or a preview), best first.
     suspend fun choose(): List<Streams.Pick> = withContext(Dispatchers.IO) {
-        Streams.rank(found, hints) { u -> Direct.playlist(MediaRequests.source(u, req.url, req.userAgent)) }
+        Streams.rank(found, hints) { u -> Direct.playlist(MediaRequests.source(u, req.url, req.userAgent))?.also { MediaRequests.noteQualities(u, it) } }
     }
     val ranked by produceState<List<Streams.Pick>?>(null, found, hints) {
         value = null
@@ -119,6 +120,9 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     val quick by produceState<QuickMeta.Meta?>(null, req.url) {
         value = withContext(Dispatchers.IO) { QuickMeta.fetch(req.url) }
     }
+    // The browser saw the real page; the app asking for it by itself may only get the one that checks the browser.
+    val live by (req.name ?: remember(req) { MutableStateFlow<String?>(null) }).collectAsStateWithLifecycle()
+    val name = live ?: quick?.title ?: Titles.clean(preview?.title) ?: Titles.clean(req.pageTitle)
     // Instagram posts can be photos or albums, which yt-dlp doesn't know: those are read from Instagram itself.
     val insta by produceState(InstaPosts.cached(req.url), req.url) {
         if (value == null && Instagram.mayHavePhotos(req.url)) value = InstaPosts.get(req.url, req.userAgent)
@@ -155,7 +159,7 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
         },
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 28.dp)) {
-            Header(info, req, quick, streamNow, pick?.seconds, photos, ordinary, found)
+            Header(info, req, quick, name, streamNow, pick?.seconds, photos, ordinary, found)
             Spacer(Modifier.height(18.dp))
 
             // What "최고 화질" comes to for this video, once the lookup knows.
@@ -213,7 +217,6 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                             streamNow -> scope.launch {
                                 // Pressed before the right video was picked: pick it now (a moment at most).
                                 val chosen = (ranked ?: withTimeoutOrNull(5_000) { choose() })?.map { it.url }?.ifEmpty { null } ?: found
-                                val name = quick?.title ?: preview?.title ?: req.pageTitle
                                 start(
                                     NewJob(
                                         url = chosen.first(), quality = quality, origin = Origin.STREAM, referer = req.url,
@@ -245,11 +248,11 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
 }
 
 @Composable
-private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, streamNow: Boolean, streamSeconds: Double?, photos: Instagram.Post?, ordinary: Boolean, found: List<String>) {
+private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, name: String?, streamNow: Boolean, streamSeconds: Double?, photos: Instagram.Post?, ordinary: Boolean, found: List<String>) {
     val colors = MaterialTheme.colorScheme
     val p = (info as? InfoState.Ready)?.preview
     // While yt-dlp is still looking, the page's own title and picture stand in.
-    val title = photos?.title ?: p?.title ?: quick?.title ?: req.pageTitle ?: Links.host(req.url)
+    val title = photos?.title ?: p?.title?.takeIf { !ordinary } ?: name ?: Links.host(req.url)
     val picture = photos?.cover ?: p?.thumbnail ?: req.pageImage ?: quick?.image
     Row(verticalAlignment = Alignment.CenterVertically) {
         ThumbBox(netImage(picture), 128.dp, 72.dp, AppIcons.Movie, if (photos != null) null else (p?.duration ?: streamSeconds)?.let { durationText(it.toLong()) })

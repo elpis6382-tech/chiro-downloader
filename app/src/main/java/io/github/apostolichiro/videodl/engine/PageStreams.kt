@@ -44,6 +44,27 @@ object PageStreams {
   }
 """
 
+    /** meta(name) and names(): what a page says about itself. */
+    const val NAMES = """
+  function meta(n) {
+    var e = document.querySelector('meta[property="' + n + '"],meta[name="' + n + '"]');
+    return e && e.content || '';
+  }
+  // What the page calls itself, and the first heading that can be seen.
+  function names() {
+    var head = '';
+    ['h1', '[itemprop="name"]', 'h2', '[class*="title" i]', '[class*="subject" i]'].some(function(s) {
+      return Array.from(document.querySelectorAll(s)).slice(0, 40).some(function(e) {
+        var t = (e.innerText || '').trim().split('\n')[0], b = e.getBoundingClientRect();
+        if (t.length < 2 || t.length > 200 || b.width < 1 || b.height < 1 || e.closest('header,nav,footer,aside')) return false;
+        head = t;
+        return true;
+      });
+    });
+    return {og: meta('og:title') || meta('twitter:title'), head: head, doc: document.title, site: meta('og:site_name')};
+  }
+"""
+
     /**
      * [HOOK] for a page opened out of sight only to get its video: more of what it plays is held, and the player is
      * only offered the best quality.
@@ -95,7 +116,7 @@ object PageStreams {
   var lists = new Map(), listed = new Map(), kept = new Map(), size = 0;
   function noteList(text, from, asked) {
     var base = /^http/i.test(from) ? from : /^http/i.test(asked) ? asked : document.baseURI;
-    var l = {asked: asked, secs: 0, kids: [], sounds: [], top: 0}, master = /#EXT-X-STREAM-INF/i.test(text), ranges = /#EXT-X-BYTERANGE/i.test(text);
+    var l = {asked: asked, secs: 0, kids: [], sounds: [], top: 0, tall: []}, master = /#EXT-X-STREAM-INF/i.test(text), ranges = /#EXT-X-BYTERANGE/i.test(text);
     lists.delete(asked);
     lists.set(asked, l);
     if (lists.size > 60) lists.delete(lists.keys().next().value);
@@ -104,7 +125,7 @@ object PageStreams {
       var m;
       t = t.trim();
       if (m = /^#EXTINF:\s*([\d.]+)/i.exec(t)) l.secs += +m[1];
-      else if (m = /^#EXT-X-STREAM-INF.*RESOLUTION=\d+x(\d+)/i.exec(t)) l.top = Math.max(l.top, +m[1]);
+      else if (m = /^#EXT-X-STREAM-INF.*RESOLUTION=\d+x(\d+)/i.exec(t)) { l.top = Math.max(l.top, +m[1]); l.tall.push(+m[1]); }
       else if (/^#EXT-X-MEDIA:/i.test(t)) { if (m = /URI="([^"]+)"/i.exec(t)) l.sounds.push(whole(m[1], base)); }
       else if (/^#EXT-X-(KEY|MAP):/i.test(t)) { if (m = /URI="([^"]+)"/i.exec(t)) listed.set(whole(m[1], base), true); }
       else if (t && t[0] !== '#') { t = whole(t, base); if (master) l.kids.push(t); else if (!ranges) listed.set(t, false); }
@@ -222,16 +243,20 @@ object PageStreams {
     var d = v && isFinite(v.duration) ? v.duration : 0, own = null, all = null;
     lists.forEach(function(l) { if (d && l.secs && Math.abs(l.secs - d) <= Math.max(1.5, d * 0.02)) own = l; });
     // (Also when it was the list of its sound that matched.)
-    if (own) lists.forEach(function(l) { if (l.kids.concat(l.sounds).indexOf(own.asked) >= 0) all = l; });
+    if (own) lists.forEach(function(l) {
+      if (l.kids.concat(l.sounds).some(function(u) { return u === own.asked || u.split('?')[0] === own.asked.split('?')[0]; })) all = l;
+    });
     return all || own;
   }
+""" + NAMES + """
   function state() {
     var v = mainVideo(), k = v ? kindOf(v) : '', r = v && recordFor(v), l = listOf(v), s = v ? v.currentSrc || v.src || '' : '';
     return {
       status: 200, page: location.href, videos: videos().length, lists: lists.size, kind: k, address: /^http/i.test(s) ? s : '', src: /^blob:/i.test(s) ? 'blob:' : s.split('?')[0], m3u8: /\.m3u8/i.test(s) ? 1 : 0,
       time: v ? v.currentTime : 0, length: v && isFinite(v.duration) ? v.duration || 0 : 0, endless: v && v.duration === Infinity ? 1 : 0, height: v ? v.videoHeight : 0,
       area: v ? area(v) : 0, playing: v && !v.paused ? 1 : 0, locked: v && (locked.has(v) || v.mediaKeys) ? 1 : 0, failed: v && v.error ? v.error.message || String(v.error.code) : '',
-      asked: l ? l.asked : '', top: l ? l.top : 0, rec: r ? r.id : 0, bytes: r ? r.bytes : 0, lost: r ? r.lost : '', sw: navigator.serviceWorker && navigator.serviceWorker.controller ? 1 : 0
+      asked: l ? l.asked : '', top: l ? l.top : 0, tall: l ? l.tall : [], choices: l ? l.kids.length : 0, names: window === top ? names() : null,
+      masters: Array.from(lists.values()).filter(function(l) { return l.kids.length > 1; }).map(function(l) { return l.asked; }).slice(-5), rec: r ? r.id : 0, bytes: r ? r.bytes : 0, lost: r ? r.lost : '', sw: navigator.serviceWorker && navigator.serviceWorker.controller ? 1 : 0
     };
   }
   function play(v) {
@@ -342,8 +367,14 @@ object PageStreams {
   // Of a list of qualities only the best one (chosen like the app does): that is then what the player gets.
   function onlyBest(text) {
     var best = null, top = [-1, -1], lines = text.split('\n');
+    function plays(l) {
+      var c = /CODECS="([^"]+)"/.exec(l);
+      try { return !c || !MS || MS.isTypeSupported('video/mp4; codecs="' + c[1] + '"'); } catch (e) { return true; }
+    }
+    // One this phone can't play would leave the page's player with nothing.
+    var some = lines.some(function(l) { return /^\s*#EXT-X-STREAM-INF/i.test(l) && plays(l); });
     lines.forEach(function(l, i) {
-      if (!/^\s*#EXT-X-STREAM-INF/i.test(l)) return;
+      if (!/^\s*#EXT-X-STREAM-INF/i.test(l) || (some && !plays(l))) return;
       var h = /RESOLUTION=\d+x(\d+)/.exec(l), w = /(?:[:,]|^)\s*BANDWIDTH=(\d+)/.exec(l), q = [h ? +h[1] : 0, w ? +w[1] : 0];
       if (q[0] > top[0] || (q[0] === top[0] && q[1] > top[1])) { top = q; best = i; }
     });

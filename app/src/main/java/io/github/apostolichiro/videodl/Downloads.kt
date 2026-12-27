@@ -1,8 +1,10 @@
 package io.github.apostolichiro.videodl
 
 import android.content.Context
+import io.github.apostolichiro.videodl.engine.Engine
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Quality
+import io.github.apostolichiro.videodl.engine.Titles
 
 /** Adding downloads. The same video is never downloaded twice (every way in goes through [duplicateOf]). */
 object Downloads {
@@ -23,6 +25,21 @@ object Downloads {
                 // ...or a stream of a page that was downloaded as a whole.
                 (origin == Origin.STREAM && pageKey != null && j.origin != Origin.STREAM && j.origin != Origin.SITE && jobKey == pageKey)
             same && (j.status != Status.DONE || (j.files.isNotEmpty() && Saver.exists(ctx, j.files[0].uri)))
+        }
+    }
+
+    /**
+     * The video on [page] turns out to be called [name]: downloads from there that have no name of their own yet
+     * get it, and so do their files.
+     */
+    fun nameLater(ctx: Context, page: String, name: String) {
+        val key = Links.normalize(page)
+        for (j in Store.jobs.value) {
+            if (j.origin != Origin.STREAM || j.referer?.let(Links::normalize) != key || Titles.clean(j.title) != null) continue
+            Store.update(j.id, persist = true) { it.copy(title = name, pageTitle = name) }
+            val f = j.files.singleOrNull()?.takeIf { j.status == Status.DONE } ?: continue
+            val to = Engine.fileName(name) + "." + f.name.substringAfterLast('.', "mp4")
+            Saver.rename(ctx, f.uri, to)?.let { Store.renameFile(j.id, f.uri, it) }
         }
     }
 

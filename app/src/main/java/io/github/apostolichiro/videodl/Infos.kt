@@ -7,6 +7,7 @@ import io.github.apostolichiro.videodl.engine.Engine
 import io.github.apostolichiro.videodl.engine.Errors
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Preview
+import io.github.apostolichiro.videodl.engine.Titles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -162,7 +163,7 @@ object QuickMeta {
             ?: Regex("""<title[^>]*>([^<]{1,300})</title>""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
                 ?.let { Html.fromHtml(it, 0).toString().trim() }?.ifBlank { null }
         val image = (meta("og:image") ?: meta("twitter:image"))?.let { runCatching { URL(URL(url), it).toString() }.getOrNull() }
-        return Meta(title, image)
+        return Meta(Titles.clean(title, meta("og:site_name"), Links.host(url)), image)
     }
 
     private fun get(url: String, limit: Int): String {

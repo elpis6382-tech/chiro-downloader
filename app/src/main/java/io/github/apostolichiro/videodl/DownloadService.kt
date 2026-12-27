@@ -19,6 +19,8 @@ import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Recording
 import io.github.apostolichiro.videodl.engine.Sniff
+import io.github.apostolichiro.videodl.engine.Streams
+import io.github.apostolichiro.videodl.engine.Titles
 import io.github.apostolichiro.videodl.engine.fixableByUpdate
 import io.github.apostolichiro.videodl.engine.needsLogin
 import kotlinx.coroutines.CoroutineScope
@@ -281,7 +283,7 @@ class DownloadService : Service() {
             var saveError: String? = null
             for (f in files) {
                 try {
-                    saved += Saver.save(this, f)
+                    saved += Saver.save(this, f, nameFor(id, f, files.size))
                 } catch (e: Exception) {
                     saveError = e.message ?: e.toString()
                 }
@@ -305,6 +307,18 @@ class DownloadService : Service() {
             cancelRequested.remove(id)
             pauseRequested.remove(id)
         }
+    }
+
+    /**
+     * What [f] is saved as: the video's name as it is known by now. A page that checks the browser first (or no
+     * name at all) isn't one; then the site and the time tell the files apart.
+     */
+    private fun nameFor(id: String, f: File, count: Int): String {
+        val job = Store.get(id) ?: return f.name
+        if (count > 1 || (job.origin != Origin.STREAM && Titles.clean(f.nameWithoutExtension) != null)) return f.name
+        val name = Titles.clean(job.title) ?: Titles.clean(job.pageTitle)
+            ?: (Links.host(job.referer ?: job.url) + " " + java.text.SimpleDateFormat("MM-dd HHmm", java.util.Locale.KOREA).format(java.util.Date()))
+        return Engine.fileName(name) + "." + f.extension
     }
 
     /**
@@ -364,7 +378,8 @@ class DownloadService : Service() {
      * Fetches the video of the page a stream was found on. First the addresses ([urls], and before them the list the
      * page's player really used), asking like the in-app browser did and then through the page itself. When no
      * address can be asked for again, what the player handed the browser is taken: from the tab if the video is all
-     * there, else from the page opened once more out of sight.
+     * there, else from the page opened once more out of sight. A file that is less than the best quality the site
+     * is known to have is only kept until a better one is there.
      */
     private fun runDirect(job: Job, urls: List<String>, work: File): Engine.Outcome {
         val id = job.id
@@ -377,6 +392,41 @@ class DownloadService : Service() {
         val refusing = mutableSetOf<String>()
         var first: Exception? = null
         var step: String? = null
+        // The best quality this video is known to have (its height), and the best file so far.
+        var goal = 0
+        var best: File? = null
+        var bestHeight = 0
+
+        fun learn(height: Int?) {
+            if (height != null && height > goal) goal = height
+        }
+
+        /**
+         * Keeps [f] if it's better than what there was. True when it can stay at that: it is the best quality known,
+         * and ([sure]) there is no sign of others. [said]: how tall the site says it is (its lists don't mind black bars).
+         */
+        fun keep(f: File?, sure: Boolean, said: Int = 0): Boolean {
+            if (f == null) return false
+            val h = Engine.heightOf(f)
+            val good = sure && (h == 0 || maxOf(h, said) >= goal * 0.9)
+            notes += "받은 화질: ${if (h > 0) "${h}p" else "모름"} (알려진 최고: ${if (goal > 0) "${goal}p" else "모름"})" + if (good) "" else " - 더 좋은 화질을 찾아봄"
+            if (best == null || h > bestHeight) {
+                best?.delete()
+                val to = File(File(work, "best").apply { mkdirs() }, f.name)
+                best = if (f.renameTo(to)) to else f
+                bestHeight = h
+            } else {
+                f.delete()
+            }
+            return good
+        }
+
+        /** The page knows better than the job what the video is called. */
+        fun name(t: String?) {
+            if (t == null || Titles.clean(Store.get(id)?.title) != null) return
+            notes += "제목: $t"
+            Store.update(id) { it.copy(title = t, pageTitle = t) }
+        }
 
         fun progress(done: Long, total: Long?, fraction: Float?, speed: Double?) {
             Store.update(id) {
@@ -397,8 +447,9 @@ class DownloadService : Service() {
             null
         } finally {
             sources.forEach {
-                notes += record(it)
+                if (it.record.isNotEmpty()) notes += record(it)
                 refusing += it.refusedBy
+                learn(it.best?.height)
             }
         }
 
@@ -416,7 +467,6 @@ class DownloadService : Service() {
                         Engine.remux(this, raw, out, forceTs = false).also { raw.delete() }
                     }
                     BrowserLine.Kind.SCRIPT -> {
-                        if (!visit && !l.isBest) throw java.io.IOException("더 좋은 화질이 따로 있음")
                         val started = SystemClock.elapsedRealtime()
                         val r = BrowserLine.record(l, visit, dir, stopped, { notes += "[$where] $it" }) { had, all, bytes ->
                             val secs = (SystemClock.elapsedRealtime() - started) / 1000.0
@@ -456,19 +506,51 @@ class DownloadService : Service() {
             tab?.lines?.let { notes += it }
             fun source(u: String, playerList: Boolean = false, onlyBrowser: Boolean = false) =
                 MediaRequests.source(u, page, job.userAgent, job.mediaReferer, applicationContext, playerList, onlyBrowser)
-            val used = tab?.list
-            val sources = listOfNotNull(used?.let { source(it, playerList = true) }) + urls.filter { it != used }.map { source(it) }
-            // On sites known to refuse, what is there already comes first.
-            val known = urls.any { Direct.hostOf(it) in Store.browserHosts }
-            var tabTried = tab == null
-            var made: File? = null
-            if (tab != null && known && tab.kind == BrowserLine.Kind.SCRIPT) {
-                tabTried = true
-                made = take(tab, visit = false)
+            learn(tab?.top)
+            learn(tab?.height)
+            // Which of the lists of qualities the page has is this video's: the one that is just as long.
+            // [others]: there may be better qualities than what is known, in lists that couldn't be read.
+            var others = false
+            var used = tab?.list
+            if (tab != null && !tab.isBest && tab.top == 0) for (m in tab.masters) {
+                val v = Direct.playlist(source(m, playerList = true))?.let { Streams.best(Streams.parse(it, m).variants) }
+                val long = v?.let { b -> Direct.playlist(source(b.url, playerList = true))?.let { Streams.parse(it, b.url).seconds } }
+                if (v == null || long == null) {
+                    others = true
+                    continue
+                }
+                // Another video's.
+                if (kotlin.math.abs(long - tab.length) > maxOf(1.5, tab.length * 0.02)) continue
+                notes += "화질 목록을 따로 찾음: ${Direct.hostOf(m)}${Direct.pathOf(m)} (최고 ${v.height ?: "?"}p)"
+                learn(v.height)
+                used = m
+                others = false
+                break
             }
-            made = made ?: ask(sources)
-            if (made == null && tab != null && !tabTried) made = take(tab, visit = false)
-            if (made == null && page?.startsWith("http") == true) {
+            // Lists known to have the best quality first, the player's own before others.
+            val order = (listOfNotNull(used) + urls).distinct().sortedByDescending { MediaRequests.bestOf(it) ?: 0 }
+            learn(MediaRequests.bestOf(order[0]))
+            val sources = order.map { source(it, playerList = it == used) }
+            val inTab = tab != null && tab.kind == BrowserLine.Kind.SCRIPT
+            // On sites known to refuse, what is there already comes first (when it is the best there is).
+            val known = urls.any { Direct.hostOf(it) in Store.browserHosts }
+            var tabTried = !inTab
+            var done = false
+            if (inTab && known && tab!!.isBest) {
+                tabTried = true
+                done = keep(take(tab, visit = false), sure = true)
+            }
+            if (!done) {
+                val f = ask(sources)
+                val from = sources.firstOrNull { it.worked }
+                // One quality without a list of others: there may still be one, when the page has such lists.
+                done = keep(f, sure = from?.best != null || !others || !inTab, said = from?.best?.height ?: 0)
+            }
+            if (!done && !tabTried && tab!!.isBest) {
+                tabTried = true
+                done = keep(take(tab, visit = false), sure = true)
+            }
+            if (!done && page?.startsWith("http") == true) {
                 step = "PLAYER"
                 Store.update(id) { it.copy(step = step, progress = null, speed = null, etaSec = null, doneBytes = null, totalBytes = null) }
                 notifyProgress(force = true)
@@ -478,25 +560,33 @@ class DownloadService : Service() {
                     return v.start(stopped).also { l ->
                         notes += "[화면 뒤 페이지] 재생 방식: " + (l.kind?.label ?: "모름")
                         notes += l.lines
+                        name(l.title(page, v.apiName))
+                        learn(l.top)
+                        learn(l.height)
                     }
                 }
                 try {
                     val l = open()
-                    // This visit has its own addresses. The page can fetch them side by side, which pays off for a long video.
-                    fun list() = ask(
-                        listOfNotNull(
+                    // This visit has its own addresses. The page can fetch them side by side, which pays off for a long
+                    // video, and the best quality can be asked for whatever the player shows.
+                    fun list(l: BrowserLine.Look): Boolean {
+                        val from = listOfNotNull(
                             l.list?.let { source(it, playerList = true, onlyBrowser = true) }
                                 ?: l.address?.takeIf { it !in urls }?.let { source(it) }
-                                ?: source(urls[0], onlyBrowser = true).takeIf { it.stream },
-                        ),
-                    )
-                    if (l.kind == BrowserLine.Kind.SCRIPT && l.length <= SHORT_S) {
-                        made = take(l, visit = true) ?: list()
-                    } else {
-                        // Addresses that work only once are used up by asking: the player gets new ones with a new visit.
-                        made = list() ?: take(if (l.kind == BrowserLine.Kind.SCRIPT) open() else l, visit = true)
+                                ?: source(urls[0], onlyBrowser = true).takeIf { it.stream && best == null },
+                        )
+                        return keep(ask(from), sure = true, said = from.firstOrNull()?.best?.height ?: 0)
                     }
-                    if (made == null && l.kind == BrowserLine.Kind.ITSELF) {
+                    val script = l.kind == BrowserLine.Kind.SCRIPT
+                    if (script && l.length <= SHORT_S) {
+                        done = keep(take(l, visit = true), sure = l.isBest || l.list == null)
+                        // Addresses that work only once are used up by now: a new visit gets new ones.
+                        if (!done) list(if (best == null) l else open())
+                    } else {
+                        done = list(l)
+                        if (!done) keep(take(if (script) open() else l, visit = true), sure = true)
+                    }
+                    if (best == null && l.kind == BrowserLine.Kind.ITSELF) {
                         first = java.io.IOException(Errors.PLAIN + "이 영상은 브라우저가 직접 재생하고 영상 서버가 다른 요청을 모두 막아서 받을 수 없어요.")
                     }
                 } catch (e: BrowserLine.NotStarted) {
@@ -504,9 +594,13 @@ class DownloadService : Service() {
                     notes += "[화면 뒤 페이지] 실패: ${e.message}"
                 }
             }
+            // Better the quality that was watched than nothing.
+            if (best == null && !tabTried) keep(take(tab!!, visit = false), sure = true)
+            val made = best
+            if (made != null && goal > 0 && bestHeight in 1 until (goal * 0.9).toInt()) notes += "사이트에는 ${goal}p가 있다고 하는데 ${bestHeight}p까지만 받아짐"
             if (made != null) {
                 if (refusing.isNotEmpty()) Store.browserHosts += refusing + Direct.hostOf(urls[0])
-                Engine.Outcome(listOf(made!!), null, false, notes.joinToString("\n"), true)
+                Engine.Outcome(listOf(made), null, false, notes.joinToString("\n"), true)
             } else {
                 val e = first ?: java.io.IOException("nothing to download")
                 Engine.Outcome(emptyList(), e.message ?: e.toString(), false, notes.joinToString("\n"), false)
@@ -529,7 +623,7 @@ class DownloadService : Service() {
                 is Event.Looking -> Unit
                 is Event.Item -> Store.update(id) {
                     it.copy(
-                        title = if (fromFallback) it.title else ev.title ?: it.title, index = ev.index, count = ev.count,
+                        title = if (fromFallback) it.title else Titles.clean(ev.title) ?: it.title, index = ev.index, count = ev.count,
                         thumbnail = it.thumbnail ?: ev.thumbnail,
                     )
                 }
@@ -546,7 +640,7 @@ class DownloadService : Service() {
                 is Event.Download -> Store.update(id) {
                     it.copy(
                         status = Status.DOWNLOADING,
-                        title = if (fromFallback) it.title else ev.title ?: it.title,
+                        title = if (fromFallback) it.title else Titles.clean(ev.title) ?: it.title,
                         progress = ev.fraction ?: it.progress.takeIf { _ -> ev.total == null && it.status == Status.DOWNLOADING },
                         doneBytes = ev.done ?: it.doneBytes,
                         totalBytes = ev.total ?: it.totalBytes.takeIf { _ -> ev.done != null && it.status == Status.DOWNLOADING },
@@ -563,7 +657,7 @@ class DownloadService : Service() {
                 }
                 is Event.Post -> if (ev.step != "MoveFiles") Store.update(id) {
                     it.copy(
-                        status = Status.PROCESSING, step = ev.step, title = if (fromFallback) it.title else ev.title ?: it.title,
+                        status = Status.PROCESSING, step = ev.step, title = if (fromFallback) it.title else Titles.clean(ev.title) ?: it.title,
                         progress = null, speed = null, etaSec = null,
                     )
                 }

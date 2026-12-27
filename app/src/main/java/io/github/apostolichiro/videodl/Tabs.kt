@@ -26,6 +26,7 @@ import io.github.apostolichiro.videodl.engine.PageData
 import io.github.apostolichiro.videodl.engine.PageStreams
 import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.Streams
+import io.github.apostolichiro.videodl.engine.Titles
 import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +49,13 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     /** "" while the tab shows the app's home page. */
     val url = MutableStateFlow(startUrl ?: "")
     val title = MutableStateFlow("")
+    /** The video's name, as well as it is known ([title] is often only that of a page that checks the browser first). */
+    val name = MutableStateFlow<String?>(null)
+    private var pageNames: Titles.Page? = null
+    /** Its name in the data the site sent for this very video. */
+    private var apiName: String? = null
+    /** The og:title of each page: sites that change pages without reloading often leave the first one's in place. */
+    private var lastOg: Pair<String, String>? = null
     val progress = MutableStateFlow(100)
     val canGoBack = MutableStateFlow(false)
     val canGoForward = MutableStateFlow(false)
@@ -165,6 +173,9 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
 
     private fun forgetStreams() {
         pageNo++
+        pageNames = null
+        apiName = null
+        name.value = null
         shortsApi?.cancel()
         shortsApi = null
         played = emptyList()
@@ -172,6 +183,25 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         own = emptyList()
         seconds = null
         show()
+    }
+
+    /** What the page says about itself now ([r]: og, head, doc, site). */
+    private fun onNames(r: org.json.JSONObject) {
+        fun s(k: String) = r.optString(k).ifBlank { null }
+        val key = Links.normalize(url.value)
+        val og = s("og")
+        val old = og != null && lastOg?.let { it.second == og && it.first != key } == true
+        if (og != null && !old) lastOg = key to og
+        pageNames = Titles.Page(if (old) null else og, s("head"), s("doc") ?: title.value, s("site"))
+        named()
+    }
+
+    private fun named() {
+        if (isHome || Web.isVideoSite(url.value)) return
+        val n = Titles.pick(pageNames ?: Titles.Page(doc = title.value), apiName, Direct.hostOf(url.value)) ?: return
+        if (n == name.value) return
+        name.value = n
+        Downloads.nameLater(owner.activity, url.value, n)
     }
 
     /** Called with [streamLock]. */
@@ -256,6 +286,10 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         val here = url.value
         if (isHome || Web.isVideoSite(here)) return false
         val data = withContext(Dispatchers.Default) { PageData.streams(text, page, from, here) }
+        if (no == pageNo && data.title != null) {
+            apiName = data.title
+            named()
+        }
         val mine = usable(data.own).map(Sniff::clean)
         val others = usable(data.others).map(Sniff::clean)
         if (no != pageNo || (mine.isEmpty() && others.isEmpty())) return false
@@ -323,18 +357,19 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         }
     }
 
-    /** Reads the page's og:image (pages that change without reloading get a moment to update it first). */
+    /** Reads the page's og:image and what it calls itself (pages that change without reloading get a moment to update it first). */
     internal fun readMeta(delayMs: Long = 0) {
         val v = view ?: return
         v.postDelayed({
             if (view !== v) return@postDelayed
             v.evaluateJavascript(META_JS) { r ->
-                val img = try {
-                    if (r == null || r == "null") null else org.json.JSONTokener(r).nextValue() as? String
+                val o = try {
+                    if (view !== v || r == null || r == "null") null else org.json.JSONObject(r)
                 } catch (_: Exception) {
                     null
                 }
-                pageImage.value = img?.takeIf { it.startsWith("http") }
+                pageImage.value = o?.optString("image")?.takeIf { it.startsWith("http") }
+                o?.let(::onNames)
             }
         }, delayMs)
     }
@@ -361,10 +396,12 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     }
 }
 
-private const val META_JS =
-    "(function(){var q=function(n){var e=document.querySelector('meta[property=\"'+n+'\"],meta[name=\"'+n+'\"]');" +
-        "return e&&e.content?e.content:null};var u=q('og:image')||q('twitter:image');" +
-        "return u?new URL(u,location.href).href:null})()"
+/** {image, og, head, doc, site}: the page's picture, and what it calls itself. */
+private const val META_JS = "(function(){" + PageStreams.NAMES + """
+  var u = meta('og:image') || meta('twitter:image'), o = names();
+  try { o.image = u ? new URL(u, location.href).href : ''; } catch (e) { o.image = ''; }
+  return o;
+})()"""
 
 /** The app's browser: any number of tabs, one in front. */
 @SuppressLint("SetJavaScriptEnabled")
@@ -596,7 +633,11 @@ class Tabs(
             }
 
             override fun onReceivedTitle(view: WebView, t: String?) {
-                if (!t.isNullOrBlank()) tab.title.value = t
+                if (!t.isNullOrBlank()) {
+                    tab.title.value = t
+                    // The real page is there now, after one that checked the browser: it has more to say.
+                    tab.readMeta(300)
+                }
             }
 
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {

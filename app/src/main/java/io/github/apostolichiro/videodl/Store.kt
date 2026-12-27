@@ -93,6 +93,8 @@ data class SheetRequest(
     val url: String,
     val origin: Origin = Origin.LINK,
     val pageTitle: String? = null,
+    /** The video's name as the browser knows it, which can still get better while the sheet is open. */
+    val name: StateFlow<String?>? = null,
     val referer: String? = null,
     val userAgent: String? = null,
     /** Video streams the page played (browser only). */

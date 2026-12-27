@@ -254,6 +254,24 @@ object Engine {
             .replace(Regex("\\s+"), " ").trim().take(80).trim().ifEmpty { "video" }
             .replace("%", "%%")
 
+    /** The same for a finished file (without its extension). */
+    fun fileName(title: String): String = outputName(title).replace("%%", "%")
+
+    /** How tall a video's picture is (0 when that can't be read). */
+    fun heightOf(f: File): Int {
+        val r = android.media.MediaMetadataRetriever()
+        return try {
+            r.setDataSource(f.path)
+            fun n(key: Int) = r.extractMetadata(key)?.toIntOrNull() ?: 0
+            val turned = n(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) % 180 != 0
+            n(if (turned) android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH else android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+        } catch (_: Exception) {
+            0
+        } finally {
+            try { r.release() } catch (_: Exception) {}
+        }
+    }
+
     /** A video file whose content isn't the MP4/WebM its name says (checked from the first bytes). */
     fun needsRepair(f: File): Boolean {
         val ext = f.extension.lowercase()

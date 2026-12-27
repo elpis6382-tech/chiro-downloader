@@ -9,8 +9,11 @@ import org.json.JSONTokener
  * entry with the id from the page's address.
  */
 object PageData {
-    /** [own]: the streams of the video the page is about. [others]: when that can't be told, everything found. */
-    class Found(val own: List<String>, val others: List<String>)
+    /**
+     * [own]: the streams of the video the page is about, and [title] its name there. [others]: when that can't be
+     * told, everything found.
+     */
+    class Found(val own: List<String>, val others: List<String>, val title: String? = null)
 
     private val address = Regex("""^(https?://[^/?#]+)([^?#]*)(?:\?([^#]*))?""", RegexOption.IGNORE_CASE)
     private val idName = Regex("""(^|_)(id|idx|no|seq|code)$""", RegexOption.IGNORE_CASE)
@@ -42,17 +45,41 @@ object PageData {
         }
         val ids = (query(top) + query(page)).filterKeys { idName.containsMatchIn(it) }.values.filter { it.isNotEmpty() && it != "0" }.toSet()
         val all = walk(root, page, ids)
-        val own = all.own?.takeIf { it.size <= MANY }
-            // Asked for by the page's id, but its entries don't say theirs: the one asked for comes first.
-            ?: if (ids.isNotEmpty() && from != null && query(from)["id"] in ids) firstEntry(root, page) else emptyList()
-        return Found(own, if (own.isEmpty()) all.urls.toList() else emptyList())
+        val named = all.own?.takeIf { it.size <= MANY }
+        // Asked for by the page's id, but its entries don't say theirs: the one asked for comes first.
+        val first = if (named == null && ids.isNotEmpty() && from != null && query(from)["id"] in ids) firstEntry(root, page) else null
+        val own = named ?: first?.let { walk(it, page, emptySet()).urls.toList() } ?: emptyList()
+        val title = if (own.isEmpty()) null else if (named != null) all.title else titleOf(first)
+        return Found(own, if (own.isEmpty()) all.urls.toList() else emptyList(), title)
+    }
+
+    private val titleNames = listOf(
+        Regex("""(^|_)(title|subject)$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|_)name$""", RegexOption.IGNORE_CASE),
+        Regex("""(^|_)(caption|description|desc|text|content)$""", RegexOption.IGNORE_CASE),
+    )
+    /** Names of other things around a video. */
+    private val notTheVideo = Regex("""author|user|nick|channel|owner|music|song|artist|categor|cate|tag|file|site|creator|singer|album|singer|shop|menu|board|group|type|class|cover|image|player""", RegexOption.IGNORE_CASE)
+
+    /** What an entry calls its video: "title", then "items_name" and the like, then a description; its own fields before those inside it. */
+    private fun titleOf(v: Any?, depth: Int = 0): String? {
+        if (v !is JSONObject) return null
+        val keys = v.keys().asSequence().filterNot { notTheVideo.containsMatchIn(it) }.toList()
+        for (names in titleNames) {
+            keys.filter { names.containsMatchIn(it) }.sortedBy { it.length }.forEach { k ->
+                (v.opt(k) as? String)?.let { Titles.clean(it) }?.let { return it }
+            }
+        }
+        if (depth < 2) keys.forEach { k -> titleOf(v.opt(k), depth + 1)?.let { return it } }
+        return null
     }
 
     private const val MANY = 4
 
-    private class Part(val urls: Set<String>, val hasId: Boolean, val own: List<String>?)
+    /** [open]: no list has been left yet on the way up from [own], so what surrounds it is still about it. */
+    private class Part(val urls: Set<String>, val hasId: Boolean, val own: List<String>?, val title: String? = null, val open: Boolean = false)
 
-    /** [Part.own]: the streams of the smallest entry that has both the id and a stream. */
+    /** [Part.own]: the streams of the smallest entry that has both the id and a stream; [Part.title]: its name. */
     private fun walk(v: Any?, page: String, ids: Set<String>): Part {
         val parts = when (v) {
             is JSONObject -> v.keys().asSequence().map { walk(v.opt(it), page, ids) }.toList()
@@ -63,19 +90,21 @@ object PageData {
         }
         val urls = parts.flatMapTo(LinkedHashSet()) { it.urls }
         val hasId = parts.any { it.hasId }
-        val own = parts.firstNotNullOfOrNull { it.own } ?: if (v is JSONObject && hasId && urls.isNotEmpty()) urls.toList() else null
-        return Part(urls, hasId, own)
+        val inner = parts.firstOrNull { it.own != null }
+        val own = inner?.own ?: if (v is JSONObject && hasId && urls.isNotEmpty()) urls.toList() else null
+        val open = own != null && v is JSONObject && inner?.open != false
+        return Part(urls, hasId, own, inner?.title ?: if (open) titleOf(v) else null, open)
     }
 
-    private fun firstEntry(v: Any?, page: String): List<String> = when (v) {
-        is JSONArray -> (0 until v.length()).asSequence().map { walk(v.opt(it), page, emptySet()).urls }.firstOrNull { it.isNotEmpty() }?.toList() ?: emptyList()
+    private fun firstEntry(v: Any?, page: String): Any? = when (v) {
+        is JSONArray -> (0 until v.length()).asSequence().map { v.opt(it) }.firstOrNull { walk(it, page, emptySet()).urls.isNotEmpty() }
         is JSONObject -> {
             val children = v.keys().asSequence().map { v.opt(it) }.filter { walk(it, page, emptySet()).urls.isNotEmpty() }.toList()
             children.firstOrNull { it is JSONArray }?.let { firstEntry(it, page) }
                 ?: children.firstOrNull { it is JSONObject }?.let { firstEntry(it, page) }
-                ?: walk(v, page, emptySet()).urls.toList()
+                ?: v
         }
-        else -> emptyList()
+        else -> null
     }
 
     private fun urlsIn(s: String, page: String): Set<String> {

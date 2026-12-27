@@ -5,6 +5,7 @@ import android.webkit.CookieManager
 import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Sniff
+import io.github.apostolichiro.videodl.engine.Streams
 
 /**
  * How the in-app browser asked for the videos its pages played, so a download can ask the same way. Many players
@@ -49,6 +50,26 @@ object MediaRequests {
     /** The page's player asked for [url] and got the list [text] from [from]. */
     fun notePlaylist(url: String, from: String, text: String) {
         synchronized(seen) { lists[Sniff.clean(url)] = Direct.Got(text.toByteArray(), from.ifEmpty { url }) }
+    }
+
+    private val tallest = object : LinkedHashMap<String, Int>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?) = size > 100
+    }
+
+    /** What the list [text] at [url] offers at best. */
+    fun noteQualities(url: String, text: String) {
+        val top = Streams.best(Streams.parse(text, url).variants)?.height ?: return
+        synchronized(seen) { tallest[Sniff.clean(url)] = top }
+    }
+
+    /** How tall the best quality in the list at [url] is; null when that isn't known. */
+    fun bestOf(url: String): Int? {
+        val key = Sniff.clean(url)
+        val list = synchronized(seen) {
+            tallest[key]?.let { return it }
+            lists[key]
+        } ?: return null
+        return Streams.best(Streams.parse(String(list.data), list.url).variants)?.height
     }
 
     private val kinds = object : LinkedHashMap<String, BrowserLine.Kind>(32, 0.75f, true) {

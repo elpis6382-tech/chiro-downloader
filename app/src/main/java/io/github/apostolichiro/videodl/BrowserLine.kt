@@ -27,9 +27,11 @@ import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.LineMessage
 import io.github.apostolichiro.videodl.engine.Links
+import io.github.apostolichiro.videodl.engine.PageData
 import io.github.apostolichiro.videodl.engine.PageStreams
 import io.github.apostolichiro.videodl.engine.Recording
 import io.github.apostolichiro.videodl.engine.Sniff
+import io.github.apostolichiro.videodl.engine.Titles
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -400,8 +402,25 @@ object BrowserLine {
         val locked get() = info.optInt("locked") == 1
         val endless get() = info.optInt("endless") == 1
         val length get() = info.optDouble("length", 0.0)
-        /** The best quality is (as far as its list says) what is playing. */
-        val isBest get() = info.optInt("top").let { it == 0 || info.optInt("height") >= it }
+        val height get() = info.optInt("height")
+        /** The best quality its list has; 0 when that isn't known. */
+        val top get() = info.optInt("top")
+        /** What is playing is the best there is, for sure: its list says so, or there are no other qualities. */
+        val isBest get() = when {
+            list == null -> false
+            info.optInt("choices") > 1 -> top > 0 && height >= top * 0.9
+            info.optInt("choices") == 1 -> true
+            else -> masters.isEmpty()
+        }
+        /** Lists of several qualities the page's player got (of this video or of others), newest first. */
+        val masters get() = info.optJSONArray("masters")?.let { a -> List(a.length()) { a.getString(it) }.reversed() } ?: emptyList()
+        /** What the page calls itself. */
+        internal var names: JSONObject? = null
+        /** The video's name, as far as the page says; [api]: from the data it fetched. */
+        fun title(page: String, api: String? = null): String? {
+            fun s(k: String) = names?.optString(k)?.ifBlank { null }
+            return Titles.pick(Titles.Page(s("og"), s("head"), s("doc"), s("site")), api, Direct.hostOf(page))
+        }
     }
 
     private fun describe(f: Frame, o: JSONObject): String {
@@ -411,7 +430,8 @@ object BrowserLine {
         return "[페이지] $where: 엿보기 켜짐, 영상 ${o.optInt("videos")}개, " +
             "주소 ${if (src.startsWith("http")) Direct.hostOf(src) + Direct.pathOf(src) else src.ifEmpty { "없음" }} (m3u8 ${if (o.optInt("m3u8") == 1) "맞음" else "아님"}), " +
             "%.0f/%.0f초, %dp, ".format(o.optDouble("time", 0.0), o.optDouble("length", 0.0), o.optInt("height")) +
-            "본 목록 ${o.optInt("lists")}개, 적어 둔 데이터 ${Fmt.size(o.optLong("bytes"))}" +
+            "본 목록 ${o.optInt("lists")}개" +
+            (o.optJSONArray("tall")?.takeIf { it.length() > 0 }?.let { a -> " (화질 " + List(a.length()) { a.getInt(it) }.sortedDescending().joinToString("/") + "p)" } ?: "") + ", 적어 둔 데이터 ${Fmt.size(o.optLong("bytes"))}" +
             (when (o.optString("lost")) { "" -> ""; "big" -> " (너무 커서 버림)"; else -> " (오래돼서 버림)" }) +
             (if (o.optInt("sw") == 1) ", 서비스 워커 있음" else "") +
             (o.optString("failed").ifEmpty { null }?.let { ", 재생 오류: ${it.take(80)}" } ?: "")
@@ -425,6 +445,7 @@ object BrowserLine {
         if (answers.isEmpty()) return null
         val (f, o) = answers.maxWith(compareBy({ Kind.of(it.second.optString("kind")) != null }, { it.second.optDouble("area", 0.0) * (1 + it.second.optInt("playing")) }, { it.second.optDouble("length", 0.0) }))
         return Look(f, o, answers.filter { it.first === f || it.second.optInt("videos") > 0 || it.second.optInt("lists") > 0 }.map { describe(it.first, it.second) })
+            .also { l -> l.names = answers.firstOrNull { it.first.main }?.second?.optJSONObject("names") }
     }
 
     /** What the tab that still shows [page] plays; null when no tab shows it any more. */
@@ -560,6 +581,10 @@ object BrowserLine {
             }
             throw NotStarted(last?.lines ?: emptyList(), if (h.gone) "페이지가 멈춤" else "${START_MS / 1000}초 안에 영상이 시작되지 않음")
         }
+
+        /** The video's name in the data the page fetched. */
+        val apiName get() = hidden?.apiName
+
         fun close() {
             hidden?.let { h -> main.post { h.close() } }
             hidden = null
@@ -594,6 +619,7 @@ object BrowserLine {
     private class HiddenPage(app: Context, page: String, private val blank: Boolean) {
         @Volatile var finishedAt = 0L
         @Volatile var gone = false
+        @Volatile var apiName: String? = null
         val view = WebView(app)
         /** Keeps fingers and the keyboard away from the page. */
         private val box = object : FrameLayout(app) {
@@ -605,7 +631,12 @@ object BrowserLine {
             view.settings.domStorageEnabled = true
             view.settings.userAgentString = view.settings.userAgentString.replace("; wv", "")
             CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
-            attach(view, if (blank) PageStreams.HOOK else PageStreams.HOOK_ALONE) {}
+            attach(view, if (blank) PageStreams.HOOK else PageStreams.HOOK_ALONE) { o ->
+                val data = o.optString("data")
+                if (data.isNotEmpty() && apiName == null) kotlin.concurrent.thread {
+                    PageData.streams(data, o.optString("page"), o.optString("from"), page).title?.let { apiName = it }
+                }
+            }
             view.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest) = request.url.scheme?.startsWith("http") != true
 

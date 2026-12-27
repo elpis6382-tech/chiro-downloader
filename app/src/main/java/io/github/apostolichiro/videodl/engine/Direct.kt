@@ -74,6 +74,12 @@ object Direct {
         val stream: Boolean = isStream(url), val seen: (String) -> Got? = { null },
     ) {
         val record: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+        /** It was a list of qualities, of which the best was taken: how tall that is said to be. */
+        @Volatile var best: Streams.Variant? = null
+            internal set
+        /** This is where the file came from. */
+        @Volatile var worked = false
+            internal set
         /** The app was refused and the browser wasn't: next time the browser goes first. */
         @Volatile var browserHelped = false
             internal set
@@ -127,9 +133,10 @@ object Direct {
                     continue
                 }
                 try {
-                    val f = download(ctx, s.url, s.stream, net, File(dir, Integer.toHexString(s.url.hashCode())), name, s.record, stopped, onProgress)
+                    val f = download(ctx, s.url, s.stream, net, File(dir, Integer.toHexString(s.url.hashCode())), name, s, stopped, onProgress)
                     (net as? BrowserNet)?.finish()
                     s.record += "성공: $label"
+                    s.worked = true
                     if (net is BrowserNet && !s.browserFirst) s.browserHelped = true
                     return f
                 } catch (e: Stopped) {
@@ -214,13 +221,13 @@ object Direct {
     ): File = download(ctx, url, isStream(url), AppNet(h, stopped, mutableListOf()), dir, name, null, stopped, onProgress)
 
     private fun download(
-        ctx: Context, url: String, stream: Boolean, net: Net, dir: File, name: String, record: MutableList<String>?,
+        ctx: Context, url: String, stream: Boolean, net: Net, dir: File, name: String, source: Source?,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         dir.mkdirs()
         val safe = Engine.outputName(name).replace("%%", "%")
-        if (stream) return hls(ctx, url, net, dir, safe, record, stopped, onProgress)
-        return file(url, (net as AppNet).h, dir, safe, record, stopped, onProgress)
+        if (stream) return hls(ctx, url, net, dir, safe, source, stopped, onProgress)
+        return file(url, (net as AppNet).h, dir, safe, source?.record, stopped, onProgress)
     }
 
     /** How the bytes of a stream are fetched. */
@@ -433,13 +440,16 @@ object Direct {
     }
 
     private fun hls(
-        ctx: Context, url: String, net: Net, dir: File, name: String, record: MutableList<String>?,
+        ctx: Context, url: String, net: Net, dir: File, name: String, source: Source?,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         var mediaUrl = url
         var playlist = text(url, net)
-        val best = Streams.best(Streams.parse(playlist, url).variants)
+        val variants = Streams.parse(playlist, url).variants
+        val best = Streams.best(variants)
         if (best != null) {
+            source?.best = best
+            source?.record?.add("사이트가 준 화질: " + variants.joinToString(", ") { "${it.height ?: "?"}p ${it.bandwidth / 1000}kbps" }.take(300) + " / 고른 것: ${best.height ?: "?"}p ${best.bandwidth / 1000}kbps")
             mediaUrl = best.url
             playlist = text(mediaUrl, net)
         }
@@ -458,7 +468,7 @@ object Direct {
         val futures = mutableListOf<Future<*>>()
         fun fail(e: Throwable): Nothing {
             if (stopped()) throw Stopped()
-            record?.add("조각을 받다가 멈춤 (${done.get()}/${pieces.size}, ${hostOf(pieces[0].first.segments[0].url)}): ${e.message}")
+            source?.record?.add("조각을 받다가 멈춤 (${done.get()}/${pieces.size}, ${hostOf(pieces[0].first.segments[0].url)}): ${e.message}")
             throw e
         }
         try {

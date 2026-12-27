@@ -100,6 +100,7 @@ import io.github.apostolichiro.videodl.WebTab
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Shortcut
 import io.github.apostolichiro.videodl.engine.Web
+import io.github.apostolichiro.videodl.engine.Titles
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -322,7 +323,7 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
                     tab.lookUpNow()
                     openSheet(
                         SheetRequest(
-                            url = url, origin = Origin.BROWSER, pageTitle = title.ifBlank { null }, referer = url,
+                            url = url, origin = Origin.BROWSER, pageTitle = Titles.clean(title), name = tab.name, referer = url,
                             userAgent = tab.view?.settings?.userAgentString, found = found, live = tab.found, hints = tab.hints, info = tab.info,
                             pageImage = tab.pageImage.value,
                         ),
