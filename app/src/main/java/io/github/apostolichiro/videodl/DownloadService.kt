@@ -15,6 +15,7 @@ import io.github.apostolichiro.videodl.engine.Instagram
 import io.github.apostolichiro.videodl.engine.Engine
 import io.github.apostolichiro.videodl.engine.Errors
 import io.github.apostolichiro.videodl.engine.Event
+import io.github.apostolichiro.videodl.engine.Feed
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Recording
@@ -468,6 +469,7 @@ class DownloadService : Service() {
                     }
                     BrowserLine.Kind.SCRIPT -> {
                         val started = SystemClock.elapsedRealtime()
+                        if (!visit) notes += "[$where] 이미 있는 양: ${(l.have * 100).toInt().coerceIn(0, 100)}%"
                         val r = BrowserLine.record(l, visit, dir, stopped, { notes += "[$where] $it" }) { had, all, bytes ->
                             val secs = (SystemClock.elapsedRealtime() - started) / 1000.0
                             progress(bytes, null, if (all > 0) (had / all).toFloat().coerceIn(0f, 1f) else null, if (secs > 1) bytes / secs else null)
@@ -500,7 +502,10 @@ class DownloadService : Service() {
         notifyProgress(force = true)
         var visit: BrowserLine.Visit? = null
         return try {
-            val tab = BrowserLine.look(page, stopped)
+            val began = SystemClock.elapsedRealtime()
+            fun after() = "%.1f초".format((SystemClock.elapsedRealtime() - began) / 1000.0)
+            val tab = BrowserLine.look(page, job.video, stopped)
+            job.video?.let { notes += "쇼츠 구분: " + if (Feed.onlyStream(it)) "영상 주소로 (번호를 찾지 못함)" else it.substringAfterLast(':') + "번" }
             val kind = tab?.kind ?: MediaRequests.kindOn(page)
             notes += "재생 방식: " + (kind?.label ?: "모름 (이 페이지에서 영상이 재생되는 것을 보지 못함)") + if (tab == null) " / 보던 탭은 닫혔거나 다른 영상으로 넘어감" else ""
             tab?.lines?.let { notes += it }
@@ -532,25 +537,35 @@ class DownloadService : Service() {
             learn(MediaRequests.bestOf(order[0]))
             val sources = order.map { source(it, playerList = it == used) }
             val inTab = tab != null && tab.kind == BrowserLine.Kind.SCRIPT
-            // On sites known to refuse, what is there already comes first (when it is the best there is).
-            val known = urls.any { Direct.hostOf(it) in Store.browserHosts }
+            // On sites known to refuse, what is there already comes first (when it is the best there is), and where only
+            // the player ever got anything, the addresses are left for last. A video the tab has all of is just taken.
+            val site = page?.let(Direct::hostOf) ?: ""
+            val byPlayer = site in Store.playerSites
+            val known = byPlayer || urls.any { Direct.hostOf(it) in Store.browserHosts }
             var tabTried = !inTab
             var done = false
-            if (inTab && known && tab!!.isBest) {
+            var asked = false
+            // A tab someone left isn't going to get any more of it.
+            fun worthIt() = tab!!.have >= 0.97 || tab.playing
+            if (inTab && tab!!.isBest && (tab.have >= 0.97 || (known && tab.playing))) {
                 tabTried = true
                 done = keep(take(tab, visit = false), sure = true)
             }
-            if (!done) {
+            fun askAll() {
+                asked = true
                 val f = ask(sources)
                 val from = sources.firstOrNull { it.worked }
+                if (from != null && site.isNotEmpty()) Store.playerSites -= site
                 // One quality without a list of others: there may still be one, when the page has such lists.
-                done = keep(f, sure = from?.best != null || !others || !inTab, said = from?.best?.height ?: 0)
+                done = keep(f, sure = from?.best != null || !others || !inTab, said = from?.best?.height ?: 0) || done
             }
-            if (!done && !tabTried && tab!!.isBest) {
+            if (!done && !byPlayer) askAll()
+            if (!done && !tabTried && tab!!.isBest && worthIt()) {
                 tabTried = true
                 done = keep(take(tab, visit = false), sure = true)
             }
-            if (!done && page?.startsWith("http") == true) {
+            // (Which page shows a video that is only known by its stream can't be told: the feed would open another one.)
+            if (!done && page?.startsWith("http") == true && !Feed.onlyStream(job.video)) {
                 step = "PLAYER"
                 Store.update(id) { it.copy(step = step, progress = null, speed = null, etaSec = null, doneBytes = null, totalBytes = null) }
                 notifyProgress(force = true)
@@ -594,11 +609,14 @@ class DownloadService : Service() {
                     notes += "[화면 뒤 페이지] 실패: ${e.message}"
                 }
             }
+            if (best == null && !asked) askAll()
             // Better the quality that was watched than nothing.
             if (best == null && !tabTried) keep(take(tab!!, visit = false), sure = true)
             val made = best
             if (made != null && goal > 0 && bestHeight in 1 until (goal * 0.9).toInt()) notes += "사이트에는 ${goal}p가 있다고 하는데 ${bestHeight}p까지만 받아짐"
             if (made != null) {
+                notes += "걸린 시간: ${after()}"
+                if (sources.none { it.worked } && site.isNotEmpty()) Store.playerSites += site
                 if (refusing.isNotEmpty()) Store.browserHosts += refusing + Direct.hostOf(urls[0])
                 Engine.Outcome(listOf(made), null, false, notes.joinToString("\n"), true)
             } else {

@@ -62,7 +62,7 @@ object PageData {
     private val notTheVideo = Regex("""author|user|nick|channel|owner|music|song|artist|categor|cate|tag|file|site|creator|singer|album|singer|shop|menu|board|group|type|class|cover|image|player""", RegexOption.IGNORE_CASE)
 
     /** What an entry calls its video: "title", then "items_name" and the like, then a description; its own fields before those inside it. */
-    private fun titleOf(v: Any?, depth: Int = 0): String? {
+    internal fun titleOf(v: Any?, depth: Int = 0): String? {
         if (v !is JSONObject) return null
         val keys = v.keys().asSequence().filterNot { notTheVideo.containsMatchIn(it) }.toList()
         for (names in titleNames) {
@@ -75,6 +75,9 @@ object PageData {
     }
 
     private const val MANY = 4
+
+    /** Every stream address in [v]. */
+    internal fun urlsOf(v: Any?, page: String): Set<String> = walk(v, page, emptySet()).urls
 
     /** [open]: no list has been left yet on the way up from [own], so what surrounds it is still about it. */
     private class Part(val urls: Set<String>, val hasId: Boolean, val own: List<String>?, val title: String? = null, val open: Boolean = false)

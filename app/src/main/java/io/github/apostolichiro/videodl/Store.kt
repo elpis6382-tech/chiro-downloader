@@ -47,6 +47,8 @@ data class NewJob(
     val thumbnail: String? = null,
     /** The Referer the browser sent for the stream (often a player's frame, not the page). */
     val mediaReferer: String? = null,
+    /** Which video of a feed it is ([io.github.apostolichiro.videodl.engine.Feed.identity]); null elsewhere, where the page says it. */
+    val video: String? = null,
 )
 
 data class Job(
@@ -78,6 +80,8 @@ data class Job(
     val totalBytes: Long? = null,
     /** Paused part-way: the pieces already downloaded are kept and used when it goes on. */
     val resume: Boolean = false,
+    /** Which video of a feed it is, see [NewJob.video]. */
+    val video: String? = null,
     val mediaReferer: String? = null,
 )
 
@@ -107,6 +111,11 @@ data class SheetRequest(
     val info: StateFlow<InfoState?>? = null,
     /** The page's own picture (og:image), shown until the lookup is done. */
     val pageImage: String? = null,
+    /** The page is a feed of short videos; [video] is the one on screen, if it is known which that is. */
+    val feed: Boolean = false,
+    val video: String? = null,
+    /** What the browser calls the video on screen until then ([BrowserLine.seenAt]). */
+    val place: String? = null,
 )
 
 sealed interface EngineState {
@@ -200,6 +209,11 @@ object Store {
         get() = prefs.getStringSet("browserHosts", null)?.toSet() ?: emptySet()
         set(v) = prefs.edit().putStringSet("browserHosts", v.toList().takeLast(100).toSet()).apply()
 
+    /** Sites whose videos could only be had from what their player shows: that comes first there. */
+    var playerSites: Set<String>
+        get() = prefs.getStringSet("playerSites", null)?.toSet() ?: emptySet()
+        set(v) = prefs.edit().putStringSet("playerSites", v.toList().takeLast(100).toSet()).apply()
+
     /** When the clipboard content last looked at was copied (so the same link isn't offered twice). */
     var clipSeenAt: Long
         get() = prefs.getLong("clipSeenAt", 0L)
@@ -240,7 +254,7 @@ object Store {
         val job = Job(
             id = UUID.randomUUID().toString(), url = n.url, quality = n.quality, createdAt = System.currentTimeMillis(),
             origin = n.origin, referer = n.referer, pageTitle = n.pageTitle, userAgent = n.userAgent, fallbacks = n.fallbacks,
-            title = n.title ?: n.pageTitle, thumbnail = n.thumbnail, mediaReferer = n.mediaReferer,
+            title = n.title ?: n.pageTitle, thumbnail = n.thumbnail, mediaReferer = n.mediaReferer, video = n.video,
         )
         _jobs.update { listOf(job) + it }
         save()
@@ -334,6 +348,7 @@ object Store {
         userAgent?.let { put("userAgent", it) }
         thumbnail?.let { put("thumbnail", it) }
         mediaReferer?.let { put("mediaReferer", it) }
+        video?.let { put("video", it) }
         doneBytes?.let { put("doneBytes", it) }
         totalBytes?.let { put("totalBytes", it) }
         progress?.let { put("progress", it.toDouble()) }
@@ -366,6 +381,7 @@ object Store {
             progress = if (has("progress")) optDouble("progress").toFloat() else null,
             resume = optBoolean("resume", false),
             mediaReferer = optString("mediaReferer").ifEmpty { null },
+            video = optString("video").ifEmpty { null },
         )
     } catch (_: Exception) {
         null

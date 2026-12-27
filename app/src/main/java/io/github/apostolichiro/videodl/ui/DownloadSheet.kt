@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.github.apostolichiro.videodl.BrowserLine
 import io.github.apostolichiro.videodl.Downloads
 import io.github.apostolichiro.videodl.InfoState
 import io.github.apostolichiro.videodl.InstaPosts
@@ -62,6 +63,7 @@ import io.github.apostolichiro.videodl.Status
 import io.github.apostolichiro.videodl.Store
 import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Estimate
+import io.github.apostolichiro.videodl.engine.Feed
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.Instagram
 import io.github.apostolichiro.videodl.engine.Links
@@ -118,7 +120,8 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     val pick = ranked?.firstOrNull()
     val streamOrder = ranked?.map { it.url } ?: found
     val quick by produceState<QuickMeta.Meta?>(null, req.url) {
-        value = withContext(Dispatchers.IO) { QuickMeta.fetch(req.url) }
+        // A feed calls itself something, not the video.
+        if (!req.feed) value = withContext(Dispatchers.IO) { QuickMeta.fetch(req.url) }
     }
     // The browser saw the real page; the app asking for it by itself may only get the one that checks the browser.
     val live by (req.name ?: remember(req) { MutableStateFlow<String?>(null) }).collectAsStateWithLifecycle()
@@ -134,8 +137,12 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     val jobs by Store.jobs.collectAsStateWithLifecycle()
     val jobsKey = jobs.map { it.id to it.status }.hashCode()
     // The same video is never downloaded twice: finished (and still on the phone), or still going.
-    val dup by produceState<Job?>(null, req.url, quality, jobsKey) {
-        value = withContext(Dispatchers.IO) { Downloads.duplicateOf(ctx, req.url, quality, req.origin, req.referer) }
+    // In a feed that goes by the video, never by the page: its address can stay the same for all of them.
+    val video = if (!req.feed) null else req.video ?: pick?.url?.let(Feed::identity)
+    val dup by produceState<Job?>(null, req.url, quality, jobsKey, video, hints) {
+        value = if (req.feed && video == null) null else withContext(Dispatchers.IO) {
+            Downloads.duplicateOf(ctx, req.url, quality, req.origin, req.referer, video, hints.own.toList() + listOfNotNull(pick?.url.takeIf { req.video == null }))
+        }
     }
     val done = dup?.status == Status.DONE
 
@@ -216,13 +223,18 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                             )
                             streamNow -> scope.launch {
                                 // Pressed before the right video was picked: pick it now (a moment at most).
-                                val chosen = (ranked ?: withTimeoutOrNull(5_000) { choose() })?.map { it.url }?.ifEmpty { null } ?: found
+                                // (In a feed the site's data has said which addresses are this video's.)
+                                val own = if (req.feed && req.video != null) found.filter { it in hints.own } else emptyList()
+                                val chosen = ranked?.map { it.url }?.ifEmpty { null } ?: own.ifEmpty { null }
+                                    ?: withTimeoutOrNull(3_000) { choose() }?.map { it.url }?.ifEmpty { null } ?: found
+                                val which = if (req.feed) req.video ?: Feed.identity(chosen.first()) else null
+                                if (which != null && req.place != null) BrowserLine.alsoKnownAs(which, req.place)
                                 start(
                                     NewJob(
                                         url = chosen.first(), quality = quality, origin = Origin.STREAM, referer = req.url,
                                         pageTitle = name, userAgent = req.userAgent, fallbacks = chosen.drop(1),
                                         title = name, thumbnail = req.pageImage ?: quick?.image ?: preview?.thumbnail,
-                                        mediaReferer = MediaRequests.refererOf(chosen.first()),
+                                        mediaReferer = MediaRequests.refererOf(chosen.first()), video = which,
                                     ),
                                 )
                             }

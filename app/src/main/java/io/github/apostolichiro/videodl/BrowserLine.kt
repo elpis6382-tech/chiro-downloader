@@ -24,6 +24,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.github.apostolichiro.videodl.engine.AdBlock
 import io.github.apostolichiro.videodl.engine.Direct
+import io.github.apostolichiro.videodl.engine.Feed
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.LineMessage
 import io.github.apostolichiro.videodl.engine.Links
@@ -143,7 +144,7 @@ object BrowserLine {
             val asked = o.getString("asked")
             MediaRequests.notePlaylist(asked, listOf(o.getString("from"), asked, page).first { it.startsWith("http") }, o.getString("playlist"))
             synchronized(frames) { askedBy[Sniff.clean(asked)] = me }
-            onPage(JSONObject().put("page", page).put("loaded", org.json.JSONArray().put(asked)).put("written", org.json.JSONArray()))
+            onPage(JSONObject().put("page", page).put("main", if (isMain) 1 else 0).put("loaded", org.json.JSONArray().put(asked)).put("written", org.json.JSONArray()))
             return
         }
         // A video just started. It belongs to the page in the address bar, also when it sits in a frame.
@@ -151,7 +152,7 @@ object BrowserLine {
             val top = synchronized(frames) { frames.values.firstOrNull { it.main && it.view === view } }?.page ?: page
             MediaRequests.notePlaying(top, kind)
         }
-        if (!o.has("hello")) onPage(o)
+        if (!o.has("hello")) onPage(o.put("main", if (isMain) 1 else 0))
     }
 
     private fun answered(r: LineMessage.Reply) {
@@ -402,6 +403,9 @@ object BrowserLine {
         val locked get() = info.optInt("locked") == 1
         val endless get() = info.optInt("endless") == 1
         val length get() = info.optDouble("length", 0.0)
+        /** How much of the video its player has already handed over (0 to 1). */
+        val have get() = info.optDouble("have", 0.0)
+        val playing get() = info.optInt("playing") == 1
         val height get() = info.optInt("height")
         /** The best quality its list has; 0 when that isn't known. */
         val top get() = info.optInt("top")
@@ -419,7 +423,10 @@ object BrowserLine {
         /** The video's name, as far as the page says; [api]: from the data it fetched. */
         fun title(page: String, api: String? = null): String? {
             fun s(k: String) = names?.optString(k)?.ifBlank { null }
-            return Titles.pick(Titles.Page(s("og"), s("head"), s("doc"), s("site")), api, Direct.hostOf(page))
+            val host = Direct.hostOf(page)
+            // What a feed calls itself isn't the video's name.
+            if (Feed.isFeed(page)) return Titles.clean(api, host) ?: Titles.clean(s("head"), host, s("site"))
+            return Titles.pick(Titles.Page(s("og"), s("head"), s("doc"), s("site")), api, host)
         }
     }
 
@@ -440,7 +447,8 @@ object BrowserLine {
     /** What the frames of [view] play; null when none of them answers. */
     private fun look(view: WebView, question: JSONObject, stopped: () -> Boolean): Look? {
         val here = synchronized(frames) { frames.values.filter { it.view === view } }
-        val answers = askAll(here, question, 3_000, stopped)
+        // Frames that are gone don't answer; the page itself does within a moment.
+        val answers = askAll(here, question, 2_000, stopped)
         answers.forEach { (f, o) -> o.optString("page").takeIf { it.startsWith("http") }?.let { f.page = it } }
         if (answers.isEmpty()) return null
         val (f, o) = answers.maxWith(compareBy({ Kind.of(it.second.optString("kind")) != null }, { it.second.optDouble("area", 0.0) * (1 + it.second.optInt("playing")) }, { it.second.optDouble("length", 0.0) }))
@@ -448,8 +456,43 @@ object BrowserLine {
             .also { l -> l.names = answers.firstOrNull { it.first.main }?.second?.optJSONObject("names") }
     }
 
-    /** What the tab that still shows [page] plays; null when no tab shows it any more. */
-    fun look(page: String?, stopped: () -> Boolean): Look? {
+    /** Where a video of a feed was seen: in [view], as the one with the source [cur]. */
+    private class Place(val view: java.lang.ref.WeakReference<WebView>, val cur: String)
+
+    private val places = object : LinkedHashMap<String, Place>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Place>?) = size > 40
+    }
+
+    /** The video [video] of a feed is the one with the source [cur] in [view]. */
+    fun seenAt(video: String, view: WebView, cur: String) {
+        synchronized(places) { places[video] = Place(java.lang.ref.WeakReference(view), cur) }
+    }
+
+    /** [video] turns out to be the one known as [other]. */
+    fun alsoKnownAs(video: String, other: String) {
+        synchronized(places) { places[other]?.let { places[video] = it } }
+    }
+
+    /** Which of [items] is on screen in [view], and the source of the video that is; null when the page doesn't answer. */
+    fun which(view: WebView, items: List<Feed.Item>): JSONObject? {
+        val f = synchronized(frames) { frames.values.firstOrNull { it.main && it.view === view } } ?: return null
+        return try {
+            ask(f, JSONObject().put("which", JSONArray(items.map { it.toJson() })), 1_500) { false }.info
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    /**
+     * What the tab that still shows [page] plays; null when no tab shows it any more. In a feed the page's address
+     * doesn't tell its videos apart: there it is the one known as [video], also when the tab has gone on.
+     */
+    fun look(page: String?, video: String?, stopped: () -> Boolean): Look? {
+        if (video != null) {
+            val p = synchronized(places) { places[video] } ?: return null
+            val v = p.view.get() ?: return null
+            return look(v, JSONObject().put("state", 1).put("src", p.cur), stopped)?.takeIf { it.kind != null }
+        }
         val key = page?.let(Links::normalize) ?: return null
         val site = Direct.originOf(page)
         val views = synchronized(frames) { frames.values.filter { it.main && Direct.originOf(it.page) == site && !Servers.has(it.view) }.map { it.view } }
@@ -468,7 +511,7 @@ object BrowserLine {
      */
     fun record(l: Look, visit: Boolean, dir: File, stopped: () -> Boolean, note: (String) -> Unit, progress: (Double, Double, Long) -> Unit): Recording {
         if (l.locked) throw Recording.Protected()
-        var rec = 0
+        var rec = l.info.optInt("rec")
         var recording = Recording(dir)
         val done = mutableMapOf<Int, Int>()
         var grew = SystemClock.elapsedRealtime()
@@ -523,14 +566,16 @@ object BrowserLine {
                 }
                 if (!visit && now - began > TAB_LIMIT_MS) throw IOException("%.0f초 중 %.0f초까지만 재생됨".format(length, edge))
                 // The player has filled up and waits for the video to play on: move it to where the next part is missing.
-                if (visit && length > 0 && now - grew > 1_500) {
+                // With a lot ahead of it already, a short silence says so.
+                val idle = if (edge - o.optDouble("at", 0.0) > 8) FULL_MS else IDLE_MS
+                if (visit && length > 0 && now - grew > idle) {
                     // It has been at the start already, and there was nothing.
                     if (edge == 0.0 && seeks >= 2 && recording.bytes > 0) recording.startsLate = true
                     seek = (edge + if (seeks % 3 == 2) 0.4 else -0.05).coerceIn(0.0, length)
                     seeks++
                     grew = now
                 }
-                Thread.sleep(300)
+                Thread.sleep(if (r.data.isNotEmpty()) 60 else 150)
             }
         } catch (e: Exception) {
             recording.close()
@@ -577,7 +622,7 @@ object BrowserLine {
                 if (l != null) last = l
                 if (l?.kind != null && (l.length > 0 || l.endless || l.locked)) return l
                 if (now > START_MS) break
-                Thread.sleep(500)
+                Thread.sleep(250)
             }
             throw NotStarted(last?.lines ?: emptyList(), if (h.gone) "페이지가 멈춤" else "${START_MS / 1000}초 안에 영상이 시작되지 않음")
         }
@@ -596,9 +641,11 @@ object BrowserLine {
 
     private const val START_MS = 40_000L
     private const val STUCK_MS = 45_000L
-    private const val TAB_STUCK_MS = 5_000L
+    private const val TAB_STUCK_MS = 2_500L
+    private const val FULL_MS = 600L
+    private const val IDLE_MS = 1_500L
     /** Someone may be watching for an hour: a page of its own is faster then. */
-    private const val TAB_LIMIT_MS = 15_000L
+    private const val TAB_LIMIT_MS = 12_000L
 
     /** Where pages out of sight are put while the app is on screen (main thread only). */
     private var stage: ViewGroup? = null
@@ -630,6 +677,8 @@ object BrowserLine {
             view.settings.javaScriptEnabled = true
             view.settings.domStorageEnabled = true
             view.settings.userAgentString = view.settings.userAgentString.replace("; wv", "")
+            // Nobody looks at it: its pictures would only hold the video up.
+            view.settings.blockNetworkImage = true
             CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
             attach(view, if (blank) PageStreams.HOOK else PageStreams.HOOK_ALONE) { o ->
                 val data = o.optString("data")

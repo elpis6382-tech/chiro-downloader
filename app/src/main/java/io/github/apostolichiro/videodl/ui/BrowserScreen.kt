@@ -97,11 +97,13 @@ import io.github.apostolichiro.videodl.Store
 import io.github.apostolichiro.videodl.Tabs
 import io.github.apostolichiro.videodl.Texts
 import io.github.apostolichiro.videodl.WebTab
+import io.github.apostolichiro.videodl.engine.Feed
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.Shortcut
 import io.github.apostolichiro.videodl.engine.Web
 import io.github.apostolichiro.videodl.engine.Titles
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 /** The 홈 tab: the browser. A new tab shows the home page (search, sites, recent downloads). */
@@ -309,6 +311,7 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
     }
     val active = count > 0
     val bounce = remember { Animatable(1f) }
+    val scope = rememberCoroutineScope()
     LaunchedEffect(active) {
         if (active) {
             bounce.snapTo(0.82f)
@@ -320,14 +323,24 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
             Modifier.size(60.dp).shadow(if (active) 10.dp else 4.dp, CircleShape).clip(CircleShape)
                 .then(if (active) Modifier.background(accents.fab) else Modifier.background(accents.fabIdle))
                 .clickable {
-                    tab.lookUpNow()
-                    openSheet(
-                        SheetRequest(
-                            url = url, origin = Origin.BROWSER, pageTitle = Titles.clean(title), name = tab.name, referer = url,
-                            userAgent = tab.view?.settings?.userAgentString, found = found, live = tab.found, hints = tab.hints, info = tab.info,
-                            pageImage = tab.pageImage.value,
-                        ),
-                    )
+                    scope.launch {
+                        // In a feed: which of its videos is on screen now, not which one the address is about.
+                        tab.settleShort()
+                        tab.lookUpNow()
+                        val s = tab.short.value
+                        val ua = tab.view?.settings?.userAgentString
+                        openSheet(
+                            if (Feed.isFeed(url)) SheetRequest(
+                                // As they are now: the feed may go on to the next video by itself.
+                                url = s?.page ?: url, origin = Origin.BROWSER, name = MutableStateFlow(tab.name.value), referer = s?.page ?: url, userAgent = ua,
+                                found = tab.found.value, live = if (tab.found.value.isEmpty()) tab.found else null, hints = MutableStateFlow(tab.hints.value),
+                                info = tab.info, pageImage = tab.pageImage.value, feed = true, video = s?.video, place = s?.place,
+                            ) else SheetRequest(
+                                url = url, origin = Origin.BROWSER, pageTitle = Titles.clean(title), name = tab.name, referer = url, userAgent = ua,
+                                found = found, live = tab.found, hints = tab.hints, info = tab.info, pageImage = tab.pageImage.value,
+                            ),
+                        )
+                    }
                 }
                 .semantics { contentDescription = "이 페이지 영상 받기" },
             contentAlignment = Alignment.Center,
