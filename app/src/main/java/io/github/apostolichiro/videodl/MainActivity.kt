@@ -155,6 +155,16 @@ class MainActivity : ComponentActivity(), FullscreenHost {
         handleIntent(intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        BrowserLine.onStage(findViewById(android.R.id.content))
+    }
+
+    override fun onStop() {
+        BrowserLine.onStage(null)
+        super.onStop()
+    }
+
     override fun onPause() {
         super.onPause()
         tabs.pauseAll()

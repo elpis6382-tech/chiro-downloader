@@ -6,11 +6,11 @@ import org.json.JSONObject
 object LineMessage {
     /**
      * [status]: the server's answer, or 0 when there was none ([error] says why). [url]: where it came from in the end.
-     * [kept]: the page's own player had received it. [itself]: the browser plays the video by itself, without a script.
+     * [kept]: the page's own player had received it. [info]: everything the page said.
      */
     class Reply(
         val id: Int, val status: Int, val url: String, val error: String?, val data: ByteArray,
-        val kept: Boolean = false, val itself: Boolean = false,
+        val kept: Boolean = false, val info: JSONObject = JSONObject(),
     )
 
     /** The size of the description (4 bytes), the description (JSON), then the bytes themselves. */
@@ -26,5 +26,5 @@ object LineMessage {
         }
     }
 
-    fun of(o: JSONObject, data: ByteArray) = Reply(o.getInt("id"), o.optInt("status"), o.optString("url"), o.optString("error").ifEmpty { null }, data, o.optInt("kept") == 1, o.optInt("itself") == 1)
+    fun of(o: JSONObject, data: ByteArray) = Reply(o.getInt("id"), o.optInt("status"), o.optString("url"), o.optString("error").ifEmpty { null }, data, o.optInt("kept") == 1, o)
 }

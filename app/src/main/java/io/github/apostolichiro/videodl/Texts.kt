@@ -26,8 +26,9 @@ object Texts {
             when (job.step) {
                 "AUDIO" -> append("소리 · ")
                 "VIDEO_ONLY" -> append("영상 · ")
+                "PLAYER" -> append("화면 뒤에서 재생하며 받는 중 · ")
             }
-            append(bytes(job) ?: job.progress?.let { "${(it * 100).toInt()}%" } ?: "받는 중")
+            append(bytes(job) ?: job.progress?.let { "${(it * 100).toInt()}%" } ?: if (job.step == "PLAYER") "준비 중" else "받는 중")
             job.speed?.takeIf { it > 0 }?.let { append(" · " + Fmt.speed(it)) }
             job.etaSec?.takeIf { it > 0 }?.let { append(" · " + Fmt.eta(it)) }
         }

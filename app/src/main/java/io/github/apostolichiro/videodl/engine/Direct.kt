@@ -60,23 +60,18 @@ object Direct {
     /** The browser that played the video. Servers that turn the app itself away still answer it. */
     interface Browser {
         fun get(url: String, stopped: () -> Boolean): Got
-        /** Something worth a line in the record. */
-        fun news(): List<String> = emptyList()
-        fun close()
     }
 
     /**
      * An address to download, and the ways to ask for it: as the app ([headers], the next when the site refuses
-     * one), or through the page's [browser], which goes first with [browserFirst]. When asking doesn't help at all,
-     * what the page's [player] receives by itself is taken. [seen]: a list as the page's player got it, if it did.
-     * [itself]: the browser played the video without a player (then nothing in the page ever holds its bytes).
-     * [via]: where the address came from. What was asked and answered is kept in [record], without the addresses'
-     * secret parts.
+     * one), or through the page's [browser], which goes first with [browserFirst]. [seen]: a list as the page's player
+     * got it, if it did ([stream]: that is what [url] is, whatever it looks like). [via]: where the address came from.
+     * What was asked and answered is kept in [record], without the addresses' secret parts.
      */
     class Source(
         val url: String, val headers: List<Headers>, val via: String = "",
-        val browser: Browser? = null, val browserFirst: Boolean = false, val player: Browser? = null,
-        val itself: Boolean? = null, val seen: (String) -> Got? = { null },
+        val browser: Browser? = null, val browserFirst: Boolean = false,
+        val stream: Boolean = isStream(url), val seen: (String) -> Got? = { null },
     ) {
         val record: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
         /** The app was refused and the browser wasn't: next time the browser goes first. */
@@ -113,27 +108,26 @@ object Direct {
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         var first: Exception? = null
+        // Servers that turned the app away: not asked by the app again for the same video at another address.
+        val refusing = mutableSetOf<String>()
         for (s in sources) {
             val app = s.headers.map { it.label to (AppNet(it, stopped, s.record) as Net) }
             // Only streams: a whole file would have to fit into the page's memory.
-            val browser = if (!isStream(s.url)) emptyList() else listOfNotNull(
+            val browser = if (!s.stream) emptyList() else listOfNotNull(
                 s.browser?.let { "브라우저로" to (BrowserNet(it, s.seen, stopped, s.record) as Net) },
-                // Its own visit to the page, with its own addresses: a list from before doesn't go with them.
-                s.player?.takeIf { s.itself != true }?.let { "플레이어로" to (BrowserNet(it, { null }, stopped, s.record, patient = true) as Net) },
             )
-            s.record += "재생 방식: " + when (s.itself) {
-                true -> "브라우저가 직접 재생 (페이지 안에서는 영상 데이터가 안 보임)"
-                false -> "페이지의 플레이어"
-                null -> "모름"
-            }
             s.record += "브라우저가 받은 목록: " + (s.seen(s.url)?.let { "있음 (${it.data.size}바이트)" } ?: "없음")
             val ways = if (s.browserFirst) browser + app else app.take(1) + browser + app.drop(1)
             var turnedAway = false
             for ((label, net) in ways) {
                 // Other headers only help when it was the headers that were refused.
                 if (net is AppNet && net !== app[0].second && !turnedAway) continue
+                if (net is AppNet && !turnedAway && hostOf(s.url) in refusing) {
+                    s.record += "건너뜀: $label - 이미 앱을 막은 서버"
+                    continue
+                }
                 try {
-                    val f = download(ctx, s.url, net, File(dir, Integer.toHexString(s.url.hashCode())), name, s.record, stopped, onProgress)
+                    val f = download(ctx, s.url, s.stream, net, File(dir, Integer.toHexString(s.url.hashCode())), name, s.record, stopped, onProgress)
                     (net as? BrowserNet)?.finish()
                     s.record += "성공: $label"
                     if (net is BrowserNet && !s.browserFirst) s.browserHelped = true
@@ -147,7 +141,10 @@ object Direct {
                     if (first == null) first = e
                     if (net is AppNet && refused(e)) {
                         turnedAway = true
-                        if (e is HttpError) s.refusedBy += e.host
+                        if (e is HttpError) {
+                            s.refusedBy += e.host
+                            refusing += e.host
+                        }
                     }
                 }
             }
@@ -155,7 +152,7 @@ object Direct {
         throw first ?: IOException("nothing to download")
     }
 
-    private fun isStream(url: String) = Sniff.kind(url) == 2 || url.substringBefore('?').endsWith(".m3u8", true)
+    fun isStream(url: String) = Sniff.kind(url) == 2 || url.substringBefore('?').endsWith(".m3u8", true)
 
     private fun refused(e: Exception) = e.message?.let { "HTTP Error 401" in it || "HTTP Error 403" in it } == true
 
@@ -214,15 +211,15 @@ object Direct {
     fun download(
         ctx: Context, url: String, h: Headers, dir: File, name: String,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
-    ): File = download(ctx, url, AppNet(h, stopped, mutableListOf()), dir, name, null, stopped, onProgress)
+    ): File = download(ctx, url, isStream(url), AppNet(h, stopped, mutableListOf()), dir, name, null, stopped, onProgress)
 
     private fun download(
-        ctx: Context, url: String, net: Net, dir: File, name: String, record: MutableList<String>?,
+        ctx: Context, url: String, stream: Boolean, net: Net, dir: File, name: String, record: MutableList<String>?,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         dir.mkdirs()
         val safe = Engine.outputName(name).replace("%%", "%")
-        if (isStream(url)) return hls(ctx, url, net, dir, safe, record, stopped, onProgress)
+        if (stream) return hls(ctx, url, net, dir, safe, record, stopped, onProgress)
         return file(url, (net as AppNet).h, dir, safe, record, stopped, onProgress)
     }
 
@@ -239,10 +236,8 @@ object Direct {
         override fun bytes(url: String, counted: AtomicLong?) = get(url, h, stopped, counted).data
     }
 
-    /** By the page's browser. [patient]: it waits for the player, asking again right away is no use. */
-    private class BrowserNet(
-        val b: Browser, val seen: (String) -> Got?, val stopped: () -> Boolean, val record: MutableList<String>, val patient: Boolean = false,
-    ) : Net {
+    /** By the page's browser. */
+    private class BrowserNet(val b: Browser, val seen: (String) -> Got?, val stopped: () -> Boolean, val record: MutableList<String>) : Net {
         private val counts = ConcurrentHashMap<How, AtomicInteger>()
         private val missing: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
@@ -268,7 +263,6 @@ object Direct {
 
         /** The pieces in one line: who received how many, and which could not be had. */
         fun finish() {
-            b.news().forEach { record += "[브라우저] $it" }
             if (counts.isEmpty() && missing.isEmpty()) return
             record += "[브라우저] 조각: " + How.entries.joinToString(" · ") { "${it.label} ${counts[it]?.get() ?: 0}개" } + " · 못 받은 것 ${missing.size}개" +
                 (missing.firstOrNull()?.let { " (예: $it)" } ?: "")
@@ -276,7 +270,7 @@ object Direct {
 
         override fun bytes(url: String, counted: AtomicLong?): ByteArray {
             var last: Exception? = null
-            for (attempt in 0 until if (patient) 1 else 3) {
+            for (attempt in 0 until 3) {
                 if (stopped()) throw Stopped()
                 try {
                     val g = b.get(url, stopped)
@@ -288,7 +282,7 @@ object Direct {
                 } catch (e: Exception) {
                     last = e
                     if (refused(e)) break
-                    if (!patient) Thread.sleep(700L * (attempt + 1))
+                    Thread.sleep(700L * (attempt + 1))
                 }
             }
             missing += hostOf(url) + pathOf(url)

@@ -8,24 +8,32 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.github.apostolichiro.videodl.engine.AdBlock
 import io.github.apostolichiro.videodl.engine.Direct
+import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.LineMessage
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.PageStreams
+import io.github.apostolichiro.videodl.engine.Recording
 import io.github.apostolichiro.videodl.engine.Sniff
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -37,24 +45,41 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Some video servers only answer a real browser. The page's own browser can fetch such a video, because it is
  * what plays it: the app asks the page (or the frame its player sits in) for the list and every piece, and gets
- * the bytes back. When the page is closed by then, it is opened once more out of sight.
+ * the bytes back ([Line]).
  *
  * What a page may fetch is up to the video's server: a video the browser plays all by itself (without a player's
  * script) can be shown by every page, but often read by none. Then a blank page at the server's own address asks
- * ([Servers]). And when a server only answers the player's own requests, the player is made to go through the
- * whole video and what it receives is taken ([Player]).
+ * ([Servers]).
+ *
+ * And some servers answer every address only once, or only the player: then nothing can be asked for again. What
+ * the player hands the browser to play is the video too, so the page writes that down, and the app takes it
+ * ([record]): from the tab when it was played there, else from the page opened once more out of sight ([Visit]).
  */
 object BrowserLine {
     private const val TAG = "VideoDl"
+    /** The size of a phone's screen, for pages out of sight. */
+    private const val WIDTH = 1080
+    private const val HEIGHT = 1920
     private const val BLANK = "<!DOCTYPE html><html><head><title></title><link rel=\"icon\" href=\"data:,\"></head><body></body></html>"
 
     /** The page that was asked is gone. */
     private class Lost(message: String) : IOException(message)
 
-    private class Frame(val me: String, @Volatile var page: String, val main: Boolean, val view: WebView, val proxy: JavaScriptReplyProxy) {
-        /** Its player got a playlist. */
-        @Volatile var hasList = false
+    /** How a video gets its data. Only what a script hands over can be written down. */
+    enum class Kind(val word: String, val label: String) {
+        SCRIPT("script", "페이지의 플레이어 (스크립트가 영상 데이터를 넣음)"),
+        ITSELF("itself", "브라우저가 직접 재생 (페이지 안에서는 영상 데이터가 안 보임)"),
+        FILE("blob", "페이지가 통째로 받아 둔 파일"),
+        WORKER("worker", "페이지의 플레이어 (화면 밖 작업자가 넣어서 데이터가 안 보임)"),
+        LIVE("live", "실시간 화면 전송"),
+        UNSEEN("unseen", "페이지의 플레이어 (데이터를 넣는 곳을 찾지 못함)");
+
+        companion object {
+            fun of(word: String) = entries.firstOrNull { it.word == word }
+        }
     }
+
+    internal class Frame(val me: String, @Volatile var page: String, val main: Boolean, val view: WebView, val proxy: JavaScriptReplyProxy)
     private class Waiting(val frame: Frame, val result: CompletableFuture<LineMessage.Reply> = CompletableFuture())
 
     private val frames = LinkedHashMap<String, Frame>()
@@ -114,16 +139,16 @@ object BrowserLine {
         }
         if (o.has("playlist")) {
             val asked = o.getString("asked")
-            MediaRequests.notePlaylist(asked, o.getString("from"), o.getString("playlist"))
-            synchronized(frames) {
-                askedBy[Sniff.clean(asked)] = me
-                frames[me]?.hasList = true
-            }
+            MediaRequests.notePlaylist(asked, listOf(o.getString("from"), asked, page).first { it.startsWith("http") }, o.getString("playlist"))
+            synchronized(frames) { askedBy[Sniff.clean(asked)] = me }
             onPage(JSONObject().put("page", page).put("loaded", org.json.JSONArray().put(asked)).put("written", org.json.JSONArray()))
             return
         }
-        // The video that just started has the stream itself as its source.
-        if (o.optInt("itself") > 0) o.getJSONArray("loaded").let { a -> for (i in 0 until a.length()) MediaRequests.notePlayer(a.getString(i), itself = true) }
+        // A video just started. It belongs to the page in the address bar, also when it sits in a frame.
+        Kind.of(o.optString("kind"))?.let { kind ->
+            val top = synchronized(frames) { frames.values.firstOrNull { it.main && it.view === view } }?.page ?: page
+            MediaRequests.notePlaying(top, kind)
+        }
         if (!o.has("hello")) onPage(o)
     }
 
@@ -150,20 +175,46 @@ object BrowserLine {
         synchronized(frames) { frames.remove(f.me) }
     }
 
-    /** One question to a page (see [PageStreams.HOOK]), waiting for the answer. */
-    private fun ask(f: Frame, question: JSONObject, timeoutMs: Long, stopped: () -> Boolean): LineMessage.Reply {
+    private fun send(f: Frame, question: JSONObject): Pair<Int, Waiting> {
         val id = ids.getAndIncrement()
         val w = Waiting(f)
         waiting[id] = w
+        val q = question.put("id", id).put("binary", binary).toString()
+        main.post {
+            try {
+                f.proxy.postMessage(q)
+            } catch (_: Exception) {
+                w.result.completeExceptionally(Lost("페이지가 닫힘"))
+            }
+        }
+        return id to w
+    }
+
+    /** The same question to several frames at once. Pages drop frames (ads mostly) without a word: those don't answer. */
+    private fun askAll(all: List<Frame>, question: JSONObject, timeoutMs: Long, stopped: () -> Boolean): List<Pair<Frame, JSONObject>> {
+        val end = SystemClock.elapsedRealtime() + timeoutMs
+        val sent = all.map { it to send(it, JSONObject(question.toString())) }
         try {
-            val q = question.put("id", id).put("binary", binary).toString()
-            main.post {
+            return sent.mapNotNull { (f, s) ->
+                if (stopped()) throw Direct.Stopped()
                 try {
-                    f.proxy.postMessage(q)
-                } catch (_: Exception) {
-                    w.result.completeExceptionally(Lost("페이지가 닫힘"))
+                    f to s.second.result.get((end - SystemClock.elapsedRealtime()).coerceAtLeast(1), TimeUnit.MILLISECONDS).info
+                } catch (_: TimeoutException) {
+                    if (!f.main) forget(f)
+                    null
+                } catch (_: ExecutionException) {
+                    null
                 }
             }
+        } finally {
+            sent.forEach { waiting.remove(it.second.first) }
+        }
+    }
+
+    /** One question to a page (see [PageStreams.HOOK]), waiting for the answer. */
+    private fun ask(f: Frame, question: JSONObject, timeoutMs: Long, stopped: () -> Boolean): LineMessage.Reply {
+        val (id, w) = send(f, question)
+        try {
             val end = SystemClock.elapsedRealtime() + timeoutMs
             while (true) {
                 if (stopped()) throw Direct.Stopped()
@@ -187,13 +238,11 @@ object BrowserLine {
     private val unreadable: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     /**
-     * The browser of the page [page], for the video at [first]. With [app] the page may be opened again out of
-     * sight when no tab has it any more. [movedTo]: where the site sends an address on to, if it does.
+     * The browser of the page [page], in a tab or out of sight ([Visit]), for the video at [first]. [movedTo]: where
+     * the site sends an address on to, if it does.
      */
     class Line(private val app: Context?, private val page: String?, private val first: String, private val movedTo: (String) -> String?) : Direct.Browser {
         @Volatile private var frame: Frame? = null
-        @Volatile private var hidden: HiddenPage? = null
-        private var opened = false
         /** What worked for a server: the page itself (true), or a blank page at the server's own address. */
         private val byPage = ConcurrentHashMap<String, Boolean>()
         /** Servers that only answered without a Referer. */
@@ -250,7 +299,7 @@ object BrowserLine {
             var last: IOException = Lost("영상이 있던 페이지를 찾지 못함")
             repeat(3) {
                 val current = frame
-                val tries = if (current != null) listOf(current) else candidates().ifEmpty { if (open(stopped)) candidates() else emptyList() }
+                val tries = if (current != null) listOf(current) else candidates()
                 if (tries.isEmpty()) throw last
                 next@ for (f in tries) {
                     // A player asks other servers without cookies; some sites want them.
@@ -280,9 +329,8 @@ object BrowserLine {
 
         /** The frame that played the video first, then others of the same page that a player could sit in. */
         private fun candidates(): List<Frame> = synchronized(frames) {
-            val mine = hidden?.view
             val key = page?.let(Links::normalize)
-            val views = frames.values.filter { it.main && (it.view === mine || Links.normalize(it.page) == key) }.map { it.view }
+            val views = frames.values.filter { it.main && Links.normalize(it.page) == key }.map { it.view }
             val here = frames.values.filter { it.view in views }
             val asked = askedBy[Sniff.clean(first)]?.let { frames[it] }
             val ref = MediaRequests.refererOf(first)?.let(Direct::originOf)
@@ -294,37 +342,11 @@ object BrowserLine {
                 ).distinct().take(4)
         }
 
-        /** Opens the page out of sight and waits until it has settled (some reload themselves once at first). */
-        @Synchronized
-        private fun open(stopped: () -> Boolean): Boolean {
-            if (opened) return hidden?.gone == false
-            if (app == null || page == null || !page.startsWith("http")) return false
-            opened = true
-            val h = make(app, page).get() ?: return false
-            hidden = h
-            val end = SystemClock.elapsedRealtime() + 30_000
-            while (SystemClock.elapsedRealtime() < end) {
-                if (stopped()) throw Direct.Stopped()
-                val done = h.finishedAt
-                if (h.gone) return false
-                if (done > 0 && SystemClock.elapsedRealtime() - done > 2_000) break
-                Thread.sleep(200)
-            }
-            return true
-        }
-
-        override fun close() {
-            hidden?.let { h -> main.post { h.close() } }
-            hidden = null
-            frame = null
-        }
     }
 
-    private enum class Kind { PAGE, PLAYER, BLANK }
-
-    private fun make(app: Context, page: String, kind: Kind = Kind.PAGE): CompletableFuture<HiddenPage?> {
+    private fun make(app: Context, page: String, blank: Boolean): CompletableFuture<HiddenPage?> {
         val made = CompletableFuture<HiddenPage?>()
-        main.post { made.complete(try { HiddenPage(app, page, kind) } catch (e: Exception) { Log.w(TAG, "page not opened", e); null }) }
+        main.post { made.complete(try { HiddenPage(app, page, blank) } catch (e: Exception) { Log.w(TAG, "page not opened", e); null }) }
         return made
     }
 
@@ -343,7 +365,7 @@ object BrowserLine {
                 if (stopped()) throw Direct.Stopped()
                 val e = pages.computeIfAbsent(origin) {
                     main.postDelayed(::sweep, IDLE_MS)
-                    Entry(make(app, "$origin/", Kind.BLANK))
+                    Entry(make(app, "$origin/", blank = true))
                 }
                 e.used = SystemClock.elapsedRealtime()
                 val h = e.page.get()
@@ -363,74 +385,227 @@ object BrowserLine {
             if (pages.isNotEmpty()) main.postDelayed(::sweep, IDLE_MS)
         }
 
+        fun has(view: WebView) = pages.values.any { it.page.isDone && it.page.get()?.view === view }
+
         private fun busy(h: HiddenPage?) = h != null && waiting.values.any { it.frame.view === h.view }
     }
 
+    /** What a page plays at the moment, in the frame that plays it. [lines]: the same for the record. */
+    class Look internal constructor(internal val from: Frame, internal val info: JSONObject, val lines: List<String>) {
+        val kind get() = Kind.of(info.optString("kind"))
+        /** The address of the list its player used, if it was seen. */
+        val list get() = info.optString("asked").ifEmpty { null }
+        /** The address the browser plays by itself. */
+        val address get() = info.optString("address").takeIf { kind == Kind.ITSELF && it.isNotEmpty() }
+        val locked get() = info.optInt("locked") == 1
+        val endless get() = info.optInt("endless") == 1
+        val length get() = info.optDouble("length", 0.0)
+        /** The best quality is (as far as its list says) what is playing. */
+        val isBest get() = info.optInt("top").let { it == 0 || info.optInt("height") >= it }
+    }
+
+    private fun describe(f: Frame, o: JSONObject): String {
+        val where = (if (f.main) "본문 " else "안쪽 틀 ") + Direct.hostOf(f.page)
+        if (o.optInt("videos") == 0) return "[페이지] $where: 엿보기 켜짐, 영상 없음, 본 목록 ${o.optInt("lists")}개"
+        val src = o.optString("src")
+        return "[페이지] $where: 엿보기 켜짐, 영상 ${o.optInt("videos")}개, " +
+            "주소 ${if (src.startsWith("http")) Direct.hostOf(src) + Direct.pathOf(src) else src.ifEmpty { "없음" }} (m3u8 ${if (o.optInt("m3u8") == 1) "맞음" else "아님"}), " +
+            "%.0f/%.0f초, %dp, ".format(o.optDouble("time", 0.0), o.optDouble("length", 0.0), o.optInt("height")) +
+            "본 목록 ${o.optInt("lists")}개, 적어 둔 데이터 ${Fmt.size(o.optLong("bytes"))}" +
+            (when (o.optString("lost")) { "" -> ""; "big" -> " (너무 커서 버림)"; else -> " (오래돼서 버림)" }) +
+            (if (o.optInt("sw") == 1) ", 서비스 워커 있음" else "") +
+            (o.optString("failed").ifEmpty { null }?.let { ", 재생 오류: ${it.take(80)}" } ?: "")
+    }
+
+    /** What the frames of [view] play; null when none of them answers. */
+    private fun look(view: WebView, question: JSONObject, stopped: () -> Boolean): Look? {
+        val here = synchronized(frames) { frames.values.filter { it.view === view } }
+        val answers = askAll(here, question, 3_000, stopped)
+        answers.forEach { (f, o) -> o.optString("page").takeIf { it.startsWith("http") }?.let { f.page = it } }
+        if (answers.isEmpty()) return null
+        val (f, o) = answers.maxWith(compareBy({ Kind.of(it.second.optString("kind")) != null }, { it.second.optDouble("area", 0.0) * (1 + it.second.optInt("playing")) }, { it.second.optDouble("length", 0.0) }))
+        return Look(f, o, answers.filter { it.first === f || it.second.optInt("videos") > 0 || it.second.optInt("lists") > 0 }.map { describe(it.first, it.second) })
+    }
+
+    /** What the tab that still shows [page] plays; null when no tab shows it any more. */
+    fun look(page: String?, stopped: () -> Boolean): Look? {
+        val key = page?.let(Links::normalize) ?: return null
+        val site = Direct.originOf(page)
+        val views = synchronized(frames) { frames.values.filter { it.main && Direct.originOf(it.page) == site && !Servers.has(it.view) }.map { it.view } }
+        for (v in views.distinct()) {
+            val l = look(v, JSONObject().put("state", 1), stopped) ?: continue
+            // Sites change pages without loading: only now it's known which one the tab shows.
+            if (synchronized(frames) { frames.values.any { it.view === v && it.main && Links.normalize(it.page) == key } }) return l
+        }
+        return null
+    }
+
     /**
-     * The player of the page [page], opened once more out of sight and without sound. It asks for the video itself;
-     * the app only takes along what it receives, and moves it on to what is still missing.
+     * Takes the video [l] plays as its player handed it to the browser, and makes an MP4 of it in [dir]. In a page
+     * out of sight ([visit]) the video is moved on to what is still missing; in a tab, where someone may be watching, it isn't:
+     * then only a video that is all there already (or soon) is taken. [progress]: seconds had, of all; bytes.
      */
-    class Player(private val app: Context, private val page: String?) : Direct.Browser {
-        private var hidden: HiddenPage? = null
-        private var frame: Frame? = null
-        private val said = java.util.Collections.synchronizedList(mutableListOf<String>())
-
-        override fun news(): List<String> = synchronized(said) { said.toList().also { said.clear() } }
-
-        override fun get(url: String, stopped: () -> Boolean): Direct.Got {
-            val f = start(stopped)
-            val r = try {
-                ask(f, JSONObject().put("url", url).put("player", 1), 60_000, stopped)
-            } catch (e: Lost) {
-                throw IOException("플레이어가 60초 안에 받지 못함 (${e.message})")
-            }
-            if (r.status !in 200..299) throw IOException("player: ${r.error ?: r.status}")
-            return Direct.Got(r.data, r.url.ifEmpty { url }, Direct.How.PLAYER)
-        }
-
-        /** Opens the page and gets its video going, until its player has a list. */
-        @Synchronized
-        private fun start(stopped: () -> Boolean): Frame {
-            frame?.let { return it }
-            if (hidden != null || page == null || !page.startsWith("http")) throw IOException("플레이어를 시작하지 못함")
-            val h = make(app, page, Kind.PLAYER).get() ?: throw IOException("페이지를 열지 못함")
-            hidden = h
-            val end = SystemClock.elapsedRealtime() + 40_000
-            while (SystemClock.elapsedRealtime() < end && !h.gone) {
-                val here = synchronized(frames) { frames.values.filter { it.view === h.view } }
-                here.firstOrNull { it.hasList }?.let { f ->
-                    said += "플레이어가 목록을 받음 (${Direct.hostOf(f.page)})"
-                    frame = f
-                    return f
+    fun record(l: Look, visit: Boolean, dir: File, stopped: () -> Boolean, note: (String) -> Unit, progress: (Double, Double, Long) -> Unit): Recording {
+        if (l.locked) throw Recording.Protected()
+        var rec = 0
+        var recording = Recording(dir)
+        val done = mutableMapOf<Int, Int>()
+        var grew = SystemClock.elapsedRealtime()
+        var advanced = grew
+        var edge = 0.0
+        var seek: Double? = null
+        var seeks = 0
+        var restarts = 0
+        val began = SystemClock.elapsedRealtime()
+        try {
+            while (true) {
+                if (stopped()) throw Direct.Stopped()
+                val q = JSONObject().put("record", 1).put("rec", rec).put("done", JSONArray((0 until (done.keys.maxOrNull() ?: -1) + 1).map { done[it] ?: 0 }))
+                seek?.let { q.put("seek", it) }
+                seek = null
+                val r = ask(l.from, q, 30_000, stopped)
+                val o = r.info
+                if (o.optInt("locked") == 1) throw Recording.Protected()
+                if (o.optInt("endless") == 1) throw IOException("is live")
+                val mimes = o.optJSONArray("tracks")?.let { a -> List(a.length()) { a.getString(it) } } ?: throw IOException("플레이어가 넣은 데이터가 없음")
+                rec = o.getInt("rec")
+                if (o.optString("lost").isNotEmpty()) throw IOException("영상이 커서 페이지가 다 적어 두지 못함")
+                recording.add(r.data, mimes).forEach { (i, n) -> done[i] = (done[i] ?: 0) + n }
+                val now = SystemClock.elapsedRealtime()
+                if (r.data.isNotEmpty()) grew = now
+                if (o.optInt("more") == 1) continue
+                val length = o.optDouble("length", 0.0)
+                val e = recording.edge(mimes.size)
+                if (e > edge + 0.01) advanced = now
+                edge = e
+                progress(edge, length, recording.bytes)
+                val stuck = now - advanced > if (visit) STUCK_MS else TAB_STUCK_MS
+                if (length > 0 && recording.complete(mimes.size, length, o.optInt("ended") == 1, if (stuck) 2.0 else 0.35)) {
+                    note("플레이어가 넣은 데이터: ${Fmt.size(recording.bytes)}, %.1f초 중 %.1f초, %dp, 위치 옮김 %d번".format(length, edge, recording.video?.height ?: 0, seeks))
+                    return recording
                 }
-                val answers = here.map { f -> try { ask(f, JSONObject().put("play", 1), 3_000, stopped) } catch (_: Lost) { null } }
-                if (answers.any { it?.itself == true } && synchronized(frames) { here.none { it.hasList } }) {
-                    throw IOException("브라우저가 직접 재생하는 영상이라 플레이어가 받는 것이 없음")
+                if (stuck) {
+                    // The player started over with a new source.
+                    if (visit && o.optInt("now") != 0 && o.optInt("now") != rec && restarts++ < 2) {
+                        recording.close()
+                        recording = Recording(dir)
+                        done.clear()
+                        rec = 0
+                        edge = 0.0
+                        advanced = now
+                        grew = now
+                        continue
+                    }
+                    throw IOException(
+                        "%.1f초 중 %.1f초까지만 받음 (%s, 화질 %d가지)".format(length, edge, Fmt.size(recording.bytes), recording.video?.qualities ?: 0),
+                    )
                 }
-                Thread.sleep(700)
+                if (!visit && now - began > TAB_LIMIT_MS) throw IOException("%.0f초 중 %.0f초까지만 재생됨".format(length, edge))
+                // The player has filled up and waits for the video to play on: move it to where the next part is missing.
+                if (visit && length > 0 && now - grew > 1_500) {
+                    // It has been at the start already, and there was nothing.
+                    if (edge == 0.0 && seeks >= 2 && recording.bytes > 0) recording.startsLate = true
+                    seek = (edge + if (seeks % 3 == 2) 0.4 else -0.05).coerceIn(0.0, length)
+                    seeks++
+                    grew = now
+                }
+                Thread.sleep(300)
             }
-            throw IOException("플레이어가 40초 안에 영상 목록을 받지 않음")
-        }
-
-        override fun close() {
-            hidden?.let { h -> main.post { h.close() } }
-            frame = null
+        } catch (e: Exception) {
+            recording.close()
+            throw e
         }
     }
 
-    /** A page that isn't shown anywhere. A [Kind.BLANK] one is only an empty page at the address [page]. */
+    /** The whole file a video has as its source inside its page. */
+    fun file(l: Look, to: File, stopped: () -> Boolean, progress: (Long, Long) -> Unit) {
+        to.outputStream().buffered(1 shl 20).use { out ->
+            var at = 0L
+            while (true) {
+                val r = ask(l.from, JSONObject().put("blob", 1).put("at", at), 30_000, stopped)
+                if (r.status != 200) throw IOException("페이지의 파일을 읽지 못함: ${r.error}")
+                out.write(r.data)
+                at += r.data.size
+                val size = r.info.optLong("size")
+                progress(at, size)
+                if (at >= size || r.data.isEmpty()) return
+            }
+        }
+    }
+
+    /**
+     * The page [page] opened once more, out of sight and without sound, to play its video there. It lives until
+     * [close], whatever happens to the tab it came from.
+     */
+    class Visit(private val app: Context, private val page: String) {
+        private var hidden: HiddenPage? = null
+
+        /** Gets the video going and says what plays. */
+        fun start(stopped: () -> Boolean): Look {
+            val h = make(app, page, blank = false).get() ?: throw IOException("페이지를 화면 뒤에서 열지 못함")
+            hidden = h
+            val began = SystemClock.elapsedRealtime()
+            var taps = 0
+            var last: Look? = null
+            while (!h.gone) {
+                val now = SystemClock.elapsedRealtime() - began
+                // Some players only start when they are pressed.
+                val tap = h.finishedAt > 0 && taps < 3 && now > 5_000 + taps * 6_000
+                if (tap) taps++
+                val l = look(h.view, JSONObject().put("play", 1).put("tap", if (tap) 1 else 0), stopped)
+                if (l != null) last = l
+                if (l?.kind != null && (l.length > 0 || l.endless || l.locked)) return l
+                if (now > START_MS) break
+                Thread.sleep(500)
+            }
+            throw NotStarted(last?.lines ?: emptyList(), if (h.gone) "페이지가 멈춤" else "${START_MS / 1000}초 안에 영상이 시작되지 않음")
+        }
+        fun close() {
+            hidden?.let { h -> main.post { h.close() } }
+            hidden = null
+        }
+    }
+
+    /** The page was opened but nothing played. [lines]: what it looked like at the end. */
+    class NotStarted(val lines: List<String>, message: String) : IOException(message)
+
+    private const val START_MS = 40_000L
+    private const val STUCK_MS = 45_000L
+    private const val TAB_STUCK_MS = 5_000L
+    /** Someone may be watching for an hour: a page of its own is faster then. */
+    private const val TAB_LIMIT_MS = 15_000L
+
+    /** Where pages out of sight are put while the app is on screen (main thread only). */
+    private var stage: ViewGroup? = null
+    private val open = mutableSetOf<HiddenPage>()
+
+    /**
+     * The app's window came to the front ([on]) or went away (null). Many players only start in a page that is
+     * really drawn, so pages out of sight sit under the app's own content, one pixel inside the screen. Without a
+     * window they run on their own, as a page that isn't attached to any counts as visible.
+     */
+    fun onStage(on: ViewGroup?) {
+        stage = on
+        open.forEach { it.place() }
+    }
+
+    /** A page nobody sees. A [blank] one is only an empty page at the address [page]. */
     @SuppressLint("SetJavaScriptEnabled")
-    private class HiddenPage(app: Context, page: String, kind: Kind) {
+    private class HiddenPage(app: Context, page: String, private val blank: Boolean) {
         @Volatile var finishedAt = 0L
         @Volatile var gone = false
         val view = WebView(app)
+        /** Keeps fingers and the keyboard away from the page. */
+        private val box = object : FrameLayout(app) {
+            override fun dispatchTouchEvent(e: MotionEvent) = false
+        }
 
         init {
             view.settings.javaScriptEnabled = true
             view.settings.domStorageEnabled = true
             view.settings.userAgentString = view.settings.userAgentString.replace("; wv", "")
             CookieManager.getInstance().setAcceptThirdPartyCookies(view, true)
-            attach(view, if (kind == Kind.PLAYER) PageStreams.HOOK_ALONE else PageStreams.HOOK) {}
+            attach(view, if (blank) PageStreams.HOOK else PageStreams.HOOK_ALONE) {}
             view.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest) = request.url.scheme?.startsWith("http") != true
 
@@ -443,7 +618,7 @@ object BrowserLine {
                 }
 
                 override fun shouldInterceptRequest(v: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    if (kind == Kind.BLANK && request.isForMainFrame) {
+                    if (blank && request.isForMainFrame) {
                         return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(BLANK.toByteArray()))
                     }
                     val host = request.url.host
@@ -457,14 +632,33 @@ object BrowserLine {
                     return true
                 }
             }
-            view.layout(0, 0, 1080, 1920)
+            view.layout(0, 0, WIDTH, HEIGHT)
+            if (!blank) {
+                box.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                box.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                box.addView(view, FrameLayout.LayoutParams(WIDTH, HEIGHT))
+                open += this
+                place()
+            }
             view.loadUrl(page)
+        }
+
+        fun place() {
+            val to = stage
+            if (box.parent === to) return
+            (box.parent as? ViewGroup)?.removeView(box)
+            if (to == null) return
+            to.addView(box, 0, ViewGroup.LayoutParams(WIDTH, HEIGHT))
+            box.translationX = (to.width.takeIf { it > 0 } ?: to.resources.displayMetrics.widthPixels) - 1f
         }
 
         fun close() {
             if (gone) return
             gone = true
+            open -= this
             drop(view)
+            (box.parent as? ViewGroup)?.removeView(box)
+            box.removeAllViews()
             view.stopLoading()
             view.destroy()
         }

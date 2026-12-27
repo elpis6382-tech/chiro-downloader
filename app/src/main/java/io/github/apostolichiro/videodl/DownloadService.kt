@@ -17,6 +17,7 @@ import io.github.apostolichiro.videodl.engine.Errors
 import io.github.apostolichiro.videodl.engine.Event
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.Links
+import io.github.apostolichiro.videodl.engine.Recording
 import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.fixableByUpdate
 import io.github.apostolichiro.videodl.engine.needsLogin
@@ -259,7 +260,7 @@ class DownloadService : Service() {
             if (outcome.files.isEmpty()) {
                 // For a stream the browser played, why that failed says more than what yt-dlp made of it afterwards.
                 val direct = directError
-                if (direct != null) fail(id, Errors.korean(direct), (directRecord ?: "").take(4000) + "\n\n" + (outcome.log ?: "").takeLast(4000))
+                if (direct != null) fail(id, Errors.korean(direct), (directRecord ?: "").take(9000) + "\n\n" + (outcome.log ?: "").takeLast(4000))
                 else fail(id, Errors.korean(outcome.error), outcome.log?.takeLast(6000))
                 return
             }
@@ -359,36 +360,163 @@ class DownloadService : Service() {
         }
     }
 
-    /** Fetches the first of [urls] that works, asking like the in-app browser did (its cookies, User-Agent, Referer, Origin). */
+    /**
+     * Fetches the video of the page a stream was found on. First the addresses ([urls], and before them the list the
+     * page's player really used), asking like the in-app browser did and then through the page itself. When no
+     * address can be asked for again, what the player handed the browser is taken: from the tab if the video is all
+     * there, else from the page opened once more out of sight.
+     */
     private fun runDirect(job: Job, urls: List<String>, work: File): Engine.Outcome {
         val id = job.id
+        val page = job.referer
+        val name = job.pageTitle ?: job.title ?: "video"
+        val stopped = { isCancelled(id) }
+        // What was asked and answered, for the record (which way worked, or why none did).
+        val notes = java.util.Collections.synchronizedList(mutableListOf<String>())
+        fun record(s: Direct.Source) = "[${s.via}] ${Direct.hostOf(s.url)}${Direct.pathOf(s.url)}\n" + synchronized(s.record) { s.record.joinToString("\n") }
+        val refusing = mutableSetOf<String>()
+        var first: Exception? = null
+        var step: String? = null
+
+        fun progress(done: Long, total: Long?, fraction: Float?, speed: Double?) {
+            Store.update(id) {
+                it.copy(
+                    status = Status.DOWNLOADING, step = step, doneBytes = done, totalBytes = total, progress = fraction, speed = speed,
+                    etaSec = if (speed != null && speed > 0 && total != null && total > done) ((total - done) / speed).toLong() else null,
+                )
+            }
+            notifyProgress()
+        }
+
+        fun ask(sources: List<Direct.Source>): File? = try {
+            if (sources.isEmpty()) null else Direct.downloadFirst(this, sources, File(work, "direct"), name, stopped, ::progress)
+        } catch (e: Direct.Stopped) {
+            throw e
+        } catch (e: Exception) {
+            if (first == null) first = e
+            null
+        } finally {
+            sources.forEach {
+                notes += record(it)
+                refusing += it.refusedBy
+            }
+        }
+
+        /** What the player of [l] gave the browser, or the file the page holds. */
+        fun take(l: BrowserLine.Look, visit: Boolean): File? {
+            val where = if (visit) "화면 뒤 페이지" else "보던 탭"
+            try {
+                if (l.locked) throw Recording.Protected()
+                val dir = File(work, "recorded").apply { deleteRecursively(); mkdirs() }
+                val out = File(dir, Engine.outputName(name).replace("%%", "%") + ".mp4")
+                val made = when (l.kind) {
+                    BrowserLine.Kind.FILE -> {
+                        val raw = File(dir, "page.bin")
+                        BrowserLine.file(l, raw, stopped) { done, total -> progress(done, total, if (total > 0) done.toFloat() / total else null, null) }
+                        Engine.remux(this, raw, out, forceTs = false).also { raw.delete() }
+                    }
+                    BrowserLine.Kind.SCRIPT -> {
+                        if (!visit && !l.isBest) throw java.io.IOException("더 좋은 화질이 따로 있음")
+                        val started = SystemClock.elapsedRealtime()
+                        val r = BrowserLine.record(l, visit, dir, stopped, { notes += "[$where] $it" }) { had, all, bytes ->
+                            val secs = (SystemClock.elapsedRealtime() - started) / 1000.0
+                            progress(bytes, null, if (all > 0) (had / all).toFloat().coerceIn(0f, 1f) else null, if (secs > 1) bytes / secs else null)
+                        }
+                        try {
+                            val video = r.video?.let { t -> File(dir, "video.mp4").also(t::write) }
+                            val audio = r.audio?.let { t -> File(dir, "audio.mp4").also(t::write) }
+                            val main = video ?: audio ?: throw java.io.IOException("플레이어가 넣은 데이터가 없음")
+                            Engine.remux(this, main, out, forceTs = false, audio = audio?.takeIf { video != null }, sameClock = true).also { video?.delete(); audio?.delete() }
+                        } finally {
+                            r.close()
+                        }
+                    }
+                    else -> throw java.io.IOException(l.kind?.label ?: "재생 중인 영상이 없음")
+                }
+                if (!made) throw java.io.IOException("받은 데이터를 MP4로 만들지 못함")
+                notes += "성공: ${where}에서 재생한 데이터"
+                return out
+            } catch (e: Direct.Stopped) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("VideoDl", "taking what the player played failed", e)
+                notes += "[$where] 재생한 데이터 받기 실패: ${e.message}"
+                if (e is Recording.Protected || e.message == "is live") throw e
+                return null
+            }
+        }
+
         Store.update(id) { it.copy(status = Status.DOWNLOADING, step = null, progress = null, speed = null, etaSec = null) }
         notifyProgress(force = true)
-        // What was asked and answered, for the record (which address worked, or why none did).
-        fun record(s: Direct.Source) = "[${s.via}] ${Direct.hostOf(s.url)}${Direct.pathOf(s.url)}\n" + synchronized(s.record) { s.record.joinToString("\n") }
-        // The page's player only ever plays the first: the others stand in for it.
-        val sources = urls.mapIndexed { i, u -> MediaRequests.source(u, job.referer, job.userAgent, job.mediaReferer, applicationContext, withPlayer = i == 0) }
+        var visit: BrowserLine.Visit? = null
         return try {
-            val f = Direct.downloadFirst(
-                this, sources, File(work, "direct"), job.pageTitle ?: job.title ?: "video",
-                stopped = { isCancelled(id) },
-            ) { done, total, fraction, speed ->
-                Store.update(id) {
-                    it.copy(
-                        status = Status.DOWNLOADING, doneBytes = done, totalBytes = total, progress = fraction, speed = speed,
-                        etaSec = if (speed != null && speed > 0 && total != null && total > done) ((total - done) / speed).toLong() else null,
-                    )
-                }
-                notifyProgress()
+            val tab = BrowserLine.look(page, stopped)
+            val kind = tab?.kind ?: MediaRequests.kindOn(page)
+            notes += "재생 방식: " + (kind?.label ?: "모름 (이 페이지에서 영상이 재생되는 것을 보지 못함)") + if (tab == null) " / 보던 탭은 닫혔거나 다른 영상으로 넘어감" else ""
+            tab?.lines?.let { notes += it }
+            fun source(u: String, playerList: Boolean = false, onlyBrowser: Boolean = false) =
+                MediaRequests.source(u, page, job.userAgent, job.mediaReferer, applicationContext, playerList, onlyBrowser)
+            val used = tab?.list
+            val sources = listOfNotNull(used?.let { source(it, playerList = true) }) + urls.filter { it != used }.map { source(it) }
+            // On sites known to refuse, what is there already comes first.
+            val known = urls.any { Direct.hostOf(it) in Store.browserHosts }
+            var tabTried = tab == null
+            var made: File? = null
+            if (tab != null && known && tab.kind == BrowserLine.Kind.SCRIPT) {
+                tabTried = true
+                made = take(tab, visit = false)
             }
-            Engine.Outcome(listOf(f), null, false, sources.filter { it.record.isNotEmpty() }.joinToString("\n\n", transform = ::record), true)
+            made = made ?: ask(sources)
+            if (made == null && tab != null && !tabTried) made = take(tab, visit = false)
+            if (made == null && page?.startsWith("http") == true) {
+                step = "PLAYER"
+                Store.update(id) { it.copy(step = step, progress = null, speed = null, etaSec = null, doneBytes = null, totalBytes = null) }
+                notifyProgress(force = true)
+                fun open(): BrowserLine.Look {
+                    visit?.close()
+                    val v = BrowserLine.Visit(applicationContext, page).also { visit = it }
+                    return v.start(stopped).also { l ->
+                        notes += "[화면 뒤 페이지] 재생 방식: " + (l.kind?.label ?: "모름")
+                        notes += l.lines
+                    }
+                }
+                try {
+                    val l = open()
+                    // This visit has its own addresses. The page can fetch them side by side, which pays off for a long video.
+                    fun list() = ask(
+                        listOfNotNull(
+                            l.list?.let { source(it, playerList = true, onlyBrowser = true) }
+                                ?: l.address?.takeIf { it !in urls }?.let { source(it) }
+                                ?: source(urls[0], onlyBrowser = true).takeIf { it.stream },
+                        ),
+                    )
+                    if (l.kind == BrowserLine.Kind.SCRIPT && l.length <= SHORT_S) {
+                        made = take(l, visit = true) ?: list()
+                    } else {
+                        // Addresses that work only once are used up by asking: the player gets new ones with a new visit.
+                        made = list() ?: take(if (l.kind == BrowserLine.Kind.SCRIPT) open() else l, visit = true)
+                    }
+                    if (made == null && l.kind == BrowserLine.Kind.ITSELF) {
+                        first = java.io.IOException(Errors.PLAIN + "이 영상은 브라우저가 직접 재생하고 영상 서버가 다른 요청을 모두 막아서 받을 수 없어요.")
+                    }
+                } catch (e: BrowserLine.NotStarted) {
+                    notes += e.lines
+                    notes += "[화면 뒤 페이지] 실패: ${e.message}"
+                }
+            }
+            if (made != null) {
+                if (refusing.isNotEmpty()) Store.browserHosts += refusing + Direct.hostOf(urls[0])
+                Engine.Outcome(listOf(made!!), null, false, notes.joinToString("\n"), true)
+            } else {
+                val e = first ?: java.io.IOException("nothing to download")
+                Engine.Outcome(emptyList(), e.message ?: e.toString(), false, notes.joinToString("\n"), false)
+            }
         } catch (e: Direct.Stopped) {
             Engine.Outcome(emptyList(), null, true, null, true)
         } catch (e: Exception) {
-            Engine.Outcome(emptyList(), e.message ?: e.toString(), false, sources.joinToString("\n\n", transform = ::record), false)
+            Engine.Outcome(emptyList(), e.message ?: e.toString(), false, notes.joinToString("\n"), false)
         } finally {
-            sources.forEach { it.browser?.close(); it.player?.close() }
-            sources.filter { it.browserHelped }.forEach { Store.browserHosts += it.refusedBy + Direct.hostOf(it.url) }
+            visit?.close()
         }
     }
 
@@ -501,6 +629,8 @@ class DownloadService : Service() {
         const val ACTION_PAUSE = "io.github.apostolichiro.videodl.PAUSE"
         const val EXTRA_ID = "id"
         private const val HOUR = 60 * 60 * 1000L
+        /** Videos up to this long (s) are had quickest by letting the page's player go through them. */
+        private const val SHORT_S = 180.0
         private const val DAY = 24 * HOUR
         private val cancelRequested: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()
         private val pauseRequested: MutableSet<String> = ConcurrentHashMap.newKeySet<String>()

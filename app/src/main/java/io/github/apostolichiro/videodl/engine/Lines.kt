@@ -269,8 +269,12 @@ object Errors {
         stderr?.lineSequence()?.map { it.trim() }?.filter { it.startsWith("ERROR:") }?.lastOrNull()?.removePrefix("ERROR:")?.trim()
             ?: stderr?.lineSequence()?.map { it.trim() }?.filter { it.isNotEmpty() }?.lastOrNull()
 
+    /** Marks a message that already says it the way the person should read it. */
+    const val PLAIN = "= "
+
     fun korean(raw: String?): String {
         val e = raw ?: return "알 수 없는 이유로 못 받았어요."
+        if (e.startsWith(PLAIN)) return e.removePrefix(PLAIN)
         val l = e.lowercase()
         return when {
             "unsupported url" in l -> "이 링크에서는 영상을 찾지 못했어요. 영상이 있는 페이지 링크인지 확인해 주세요."
@@ -288,7 +292,7 @@ object Errors {
             "is live" in l || "live stream" in l && "not" in l -> "생방송 중인 영상은 끝난 뒤에 받아 주세요."
             "no space left" in l -> "저장공간이 부족해요. 공간을 비우고 다시 해보세요."
             "403" in l || "forbidden" in l -> "사이트가 다운로드를 막았어요(403). 앱 안 브라우저에서 영상을 다시 재생한 뒤 파란 버튼으로 받아 보세요."
-            "failed to fetch" in l || "browser: " in l || "player: " in l || "플레이어" in l ->
+            "failed to fetch" in l || "browser: " in l ->
                 "영상 서버가 앱과 브라우저의 요청을 모두 막았어요. 이 영상을 눌러 기록을 [복사]해 두면 원인을 찾을 수 있어요."
             "not a stream playlist" in l || "a web page, not a video" in l || "empty stream" in l || "file is empty" in l ->
                 "받은 내용이 영상이 아니에요. 페이지에서 영상을 재생한 뒤 다시 받아 보세요."

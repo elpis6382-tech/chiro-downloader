@@ -119,10 +119,10 @@ class PageDataTest {
         assertNull(LineMessage.read(byteArrayOf(0, 0)))
         assertNull(LineMessage.read(byteArrayOf(127, 0, 0, 0, 1)))
         assertNull(LineMessage.read("not from the hook".toByteArray()))
-        assertEquals(false, r.kept || r.itself)
+        assertEquals(false, r.kept)
         val kept = LineMessage.of(org.json.JSONObject("""{"id":8,"status":200,"kept":1}"""), body)
         assertEquals(true, kept.kept)
-        assertEquals(true, LineMessage.of(org.json.JSONObject("""{"id":9,"status":200,"itself":1}"""), body).itself)
+        assertEquals("script", LineMessage.of(org.json.JSONObject("""{"id":9,"status":200,"kind":"script"}"""), body).info.optString("kind"))
     }
 
     @Test
@@ -135,6 +135,8 @@ class PageDataTest {
     fun saysWhenEveryWayWasRefused() {
         val refused = Errors.korean("페이지: browser: TypeError: Failed to fetch / 영상 서버 주소: HTTP Error 403")
         assertTrue("403" in refused)
+        assertEquals("그대로 보여 줘요.", Errors.korean(Errors.PLAIN + "그대로 보여 줘요."))
+        assertEquals("DRM으로 보호된 영상이라 받을 수 없어요.", Errors.korean(io.github.apostolichiro.videodl.engine.Recording.Protected().message))
         assertTrue("[복사]" in Errors.korean("페이지: browser: TypeError: Failed to fetch / 영상 서버 주소: browser: 답을 읽지 못함"))
     }
 }
