@@ -1,11 +1,15 @@
 package io.github.apostolichiro.videodl
 
+import io.github.apostolichiro.videodl.engine.Feed
 import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.Links
 
 /** The words shown for a job, shared by the screens and the notification. */
 object Texts {
-    fun title(job: Job): String = job.title ?: job.files.firstOrNull()?.name ?: Links.host(job.url)
+    fun title(job: Job): String = job.title ?: job.files.firstOrNull()?.name ?: short(job.video) ?: Links.host(job.url)
+
+    /** What a video of a feed is called for as long as nobody knows its name. */
+    fun short(video: String?): String? = if (video == null) null else Feed.numberOf(video)?.let { "쇼츠 $it" } ?: "쇼츠 영상"
 
     /** "24.1MB / 38.9MB" (or just "24.1MB" while the total isn't known). */
     private fun bytes(job: Job): String? {

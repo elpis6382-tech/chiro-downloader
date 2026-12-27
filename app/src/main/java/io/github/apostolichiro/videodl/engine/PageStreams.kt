@@ -256,15 +256,33 @@ object PageStreams {
     });
     return best;
   }
-  // The list that belongs to a video: as long as the video is. Of several qualities, the list of them all.
-  function listOf(v) {
-    var d = v && isFinite(v.duration) ? v.duration : 0, own = null, all = null;
-    lists.forEach(function(l) { if (d && l.secs && Math.abs(l.secs - d) <= Math.max(1.5, d * 0.02)) own = l; });
-    // (Also when it was the list of its sound that matched.)
-    if (own) lists.forEach(function(l) {
-      if (l.kids.concat(l.sounds).some(function(u) { return u === own.asked || u.split('?')[0] === own.asked.split('?')[0]; })) all = l;
+  // The list of all qualities a list is in. (Also when it was the list of its sound that matched.)
+  function parentOf(l) {
+    var exact = null, alike = [], bare = l.asked.split('?')[0];
+    lists.forEach(function(m) {
+      var k = m.kids.concat(m.sounds);
+      if (k.indexOf(l.asked) >= 0) exact = m;
+      else if (k.some(function(u) { return u.split('?')[0] === bare; })) alike.push(m);
     });
-    return all || own;
+    // Several alike: sites that give all their videos the same address with another token.
+    return {l: exact || alike.pop() || l, sure: !!exact || alike.length < 1};
+  }
+  // The list that belongs to a video ({l}): the one that is as long, the closest and then the newest first. Not {sure}
+  // when another video's could be meant: pages load the next ones ahead, and short ones are often about as long.
+  function listsOf(v) {
+    var d = v && isFinite(v.duration) ? v.duration : 0, near = [], groups = [], kid;
+    if (d) lists.forEach(function(l) {
+      var off = Math.abs(l.secs - d);
+      if (l.secs && off <= Math.max(1.5, d * 0.02)) near.unshift({l: l, off: off < 0.05 ? 0 : off});
+    });
+    near.sort(function(a, b) { return a.off - b.off; });
+    near.forEach(function(n) {
+      var p = parentOf(n.l);
+      if (!groups.some(function(g) { return g.l === p.l; })) groups.push({l: p.l, kid: n.l, off: n.off, sure: p.sure});
+    });
+    if (!groups.length) return {l: null, sure: false, all: []};
+    kid = groups[0];
+    return {l: kid.l, kid: kid.kid, sure: kid.sure && (groups.length < 2 || groups[1].off - kid.off > 0.25), all: groups.map(function(g) { return g.l.asked; })};
   }
 """ + NAMES + """
   function state(src) {
@@ -275,22 +293,28 @@ object PageStreams {
       if (!left || !left.last) return {status: 200, page: location.href, videos: 0, lists: lists.size, kind: '', names: window === top ? names() : null};
       return Object.assign({}, left.last, {page: location.href, playing: 0, area: 0, bytes: left.bytes, lost: left.lost, have: share(left)});
     }
-    var k = v ? kindOf(v) : '', r = v && recordFor(v), l = listOf(v), s = v ? v.currentSrc || v.src || '' : '';
+    var k = v ? kindOf(v) : '', r = v && recordFor(v), g = listsOf(v), l = g.l, s = v ? v.currentSrc || v.src || '' : '';
     var all = {
       status: 200, cur: v ? srcOf(v) : '', have: r ? share(r) : 0, page: location.href, videos: videos().length, lists: lists.size, kind: k, address: /^http/i.test(s) ? s : '', src: /^blob:/i.test(s) ? 'blob:' : s.split('?')[0], m3u8: /\.m3u8/i.test(s) ? 1 : 0,
       time: v ? v.currentTime : 0, length: v && isFinite(v.duration) ? v.duration || 0 : 0, endless: v && v.duration === Infinity ? 1 : 0, height: v ? v.videoHeight : 0,
       area: v ? area(v) : 0, playing: v && !v.paused ? 1 : 0, locked: v && (locked.has(v) || v.mediaKeys) ? 1 : 0, failed: v && v.error ? v.error.message || String(v.error.code) : '',
-      asked: l ? l.asked : '', top: l ? l.top : 0, tall: l ? l.tall : [], choices: l ? l.kids.length : 0, names: window === top ? names() : null,
+      asked: l ? l.asked : '', doubt: l && !g.sure ? 1 : 0, top: l ? l.top : 0, tall: l ? l.tall : [], choices: l ? l.kids.length : 0, names: window === top ? names() : null,
       masters: Array.from(lists.values()).filter(function(l) { return l.kids.length > 1; }).map(function(l) { return l.asked; }).slice(-5), rec: r ? r.id : 0, bytes: r ? r.bytes : 0, lost: r ? r.lost : '', sw: navigator.serviceWorker && navigator.serviceWorker.controller ? 1 : 0
     };
     if (r) r.last = all;
     return all;
   }
+  // Numbers for elements, to tell whether one is the same as before.
+  var numbers = new WeakMap(), nth = 0;
+  function number(e) {
+    if (!numbers.has(e)) numbers.set(e, ++nth);
+    return numbers.get(e);
+  }
   // Which of [items] ({id, title, cover, secs, urls}) is on screen: told by the list its player uses, and by what
   // the page has written around the video (its id in some attribute, its picture, its title).
   function which(items) {
     var v = mainVideo(), said = [], text = '', box = v, best = '', top = 0, twice = false;
-    if (!v) return {status: 200, item: '', cur: ''};
+    if (!v) return {status: 200, page: location.href, item: '', cur: ''};
     // Remembered for when the page goes on to the next one.
     state();
     function big(e) { return e === document.body || e === document.documentElement || e.scrollHeight > innerHeight * 1.4 || e.getBoundingClientRect().height > innerHeight * 1.4; }
@@ -304,17 +328,22 @@ object PageStreams {
     for (var p = box.parentElement, n = 0; p && p !== document.body && n < 4; p = p.parentElement, n++) hear(p);
     // One <video> can also lie over (or under) the slides.
     var b = v.getBoundingClientRect(), x = (Math.max(b.left, 0) + Math.min(b.right, innerWidth)) / 2, y = (Math.max(b.top, 0) + Math.min(b.bottom, innerHeight)) / 2;
+    var slot = [];
     (document.elementsFromPoint(x, y) || []).forEach(function(e) {
+      if (!big(e) && e !== v && e.tagName !== 'VIDEO' && area(e) > innerWidth * innerHeight / 2) slot.push(number(e));
       if (big(e) || box.contains(e)) return;
       [e].concat(Array.from(e.querySelectorAll('*')).slice(0, 200)).forEach(hear);
       text += '\n' + (e.innerText || '');
     });
     function bare(u) { return String(u || '').split(/[?#]/)[0]; }
-    var l = listOf(v), used = [l && l.asked, v.currentSrc, v.src].map(bare).filter(function(u) { return /^http/.test(u); });
+    var l = listsOf(v), itself = /^http/i.test(v.currentSrc || v.src || '') ? v.currentSrc || v.src : '';
+    var used = (itself ? [itself] : l.sure ? [l.l.asked, l.kid.asked] : []).map(function(u) { return whole(u); }), bares = used.map(bare), strong = false;
     var d = isFinite(v.duration) ? v.duration : 0;
     items.forEach(function(i) {
-      var s = 0, id = String(i.id), cover = bare(i.cover).replace(/^https?:\/\/[^\/]+/, '');
-      if (i.urls.some(function(u) { return used.indexOf(bare(whole(u))) >= 0; })) s += 6;
+      var s = 0, id = String(i.id), cover = bare(i.cover).replace(/^https?:\/\/[^\/]+/, ''), mine;
+      // Without the token only where the rest of the address is one video's alone.
+      if (i.urls.some(function(u) { return used.indexOf(whole(u)) >= 0; }) || (i.keyed || []).some(function(u) { return bares.indexOf(bare(whole(u))) >= 0; })) s += 20;
+      mine = s > 0;
       if (said.indexOf(id) >= 0) s += 4;
       else if (id.length > 2) {
         var at = new RegExp('(^|[^A-Za-z0-9])' + id.replace(/[^\w]/g, '\\$&') + '([^A-Za-z0-9]|$)');
@@ -323,9 +352,14 @@ object PageStreams {
       if (cover.length > 8 && said.some(function(t) { return t.indexOf(cover) >= 0; })) s += 4;
       if (i.title && i.title.length > 2 && text.indexOf(i.title) >= 0) s += 3;
       if (d && i.secs && Math.abs(d - i.secs) <= 1) s += 1;
-      if (s > top) { top = s; best = id; twice = false; } else if (s === top) twice = true;
+      if (s > top) { top = s; best = id; twice = false; strong = mine; } else if (s === top) twice = true;
     });
-    return {status: 200, item: top >= 3 && !twice ? best : '', cur: srcOf(v), secs: d, head: names(box).head};
+    return {
+      status: 200, page: location.href, item: top >= 3 && !twice ? best : '', sure: strong && !twice ? 1 : 0, cur: srcOf(v), secs: d, head: names(box).head,
+      // The place on the page with what is written there: still the same when a player only starts over.
+      slot: slot.length && d ? slot.join() + '|' + Math.round(d * 10) + '|' + text.replace(/[\d\s:.,]+/g, '').slice(0, 300) : '',
+      list: itself ? (/\.m3u8/i.test(itself) ? itself : '') : l.sure ? l.l.asked : '', maybe: itself ? [] : l.all.slice(0, 4)
+    };
   }
   function play(v) {
     try { v.muted = true; var p = v.play(); if (p) p.catch(function() {}); } catch (e) {}

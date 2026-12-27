@@ -398,6 +398,10 @@ object BrowserLine {
         val kind get() = Kind.of(info.optString("kind"))
         /** The address of the list its player used, if it was seen. */
         val list get() = info.optString("asked").ifEmpty { null }
+        /** Another video's list may be meant by [list]: there are several that are just as long. */
+        val doubt get() = info.optInt("doubt") == 1
+        /** Its list has no other qualities. */
+        val single get() = list != null && info.optInt("choices") <= 1
         /** The address the browser plays by itself. */
         val address get() = info.optString("address").takeIf { kind == Kind.ITSELF && it.isNotEmpty() }
         val locked get() = info.optInt("locked") == 1
@@ -466,11 +470,6 @@ object BrowserLine {
     /** The video [video] of a feed is the one with the source [cur] in [view]. */
     fun seenAt(video: String, view: WebView, cur: String) {
         synchronized(places) { places[video] = Place(java.lang.ref.WeakReference(view), cur) }
-    }
-
-    /** [video] turns out to be the one known as [other]. */
-    fun alsoKnownAs(video: String, other: String) {
-        synchronized(places) { places[other]?.let { places[video] = it } }
     }
 
     /** Which of [items] is on screen in [view], and the source of the video that is; null when the page doesn't answer. */

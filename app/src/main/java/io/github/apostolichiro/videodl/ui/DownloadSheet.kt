@@ -48,7 +48,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import io.github.apostolichiro.videodl.BrowserLine
 import io.github.apostolichiro.videodl.Downloads
 import io.github.apostolichiro.videodl.InfoState
 import io.github.apostolichiro.videodl.InstaPosts
@@ -74,6 +73,9 @@ import io.github.apostolichiro.videodl.engine.Titles
 import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import io.github.apostolichiro.videodl.Texts
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -138,12 +140,14 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     val jobsKey = jobs.map { it.id to it.status }.hashCode()
     // The same video is never downloaded twice: finished (and still on the phone), or still going.
     // In a feed that goes by the video, never by the page: its address can stay the same for all of them.
-    val video = if (!req.feed) null else req.video ?: pick?.url?.let(Feed::identity)
+    val video = req.video
     val dup by produceState<Job?>(null, req.url, quality, jobsKey, video, hints) {
-        value = if (req.feed && video == null) null else withContext(Dispatchers.IO) {
-            Downloads.duplicateOf(ctx, req.url, quality, req.origin, req.referer, video, hints.own.toList() + listOfNotNull(pick?.url.takeIf { req.video == null }))
-        }
+        value = withContext(Dispatchers.IO) { Downloads.duplicateOf(ctx, req.url, quality, req.origin, req.referer, video, hints.own.toList()) }
     }
+    // Which video the app takes this for and why, and what it was compared with.
+    val checked = if (!req.feed || video == null) null else dup?.let { d ->
+        "겹친 기록 ${d.id.take(8)} (${Downloads.sameVideo(d, video, hints.own.toList())}, 그 기록의 기준 ${d.video ?: "없음"}, ${Texts.title(d).take(30)})"
+    } ?: "겹친 기록 없음"
     val done = dup?.status == Status.DONE
 
     fun close(after: () -> Unit = {}) {
@@ -197,6 +201,12 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                 )
             }
 
+            if (checked != null) Text(
+                "확인용: ${Feed.numberOf(video)?.let { "${it}번" } ?: "번호 모름"} · 기준 $video · $checked",
+                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 10.dp, start = 4.dp).clickable { app.copy("${req.trace}\n중복 검사: $checked\n제목: ${name ?: "없음"}") },
+            )
+
             Spacer(Modifier.height(14.dp))
             val label = when {
                 dup != null && done -> if (photos != null) "받은 사진 보기" else "받은 영상 보기"
@@ -224,17 +234,18 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                             streamNow -> scope.launch {
                                 // Pressed before the right video was picked: pick it now (a moment at most).
                                 // (In a feed the site's data has said which addresses are this video's.)
-                                val own = if (req.feed && req.video != null) found.filter { it in hints.own } else emptyList()
-                                val chosen = ranked?.map { it.url }?.ifEmpty { null } ?: own.ifEmpty { null }
+                                // (The site may still be answering which those are.)
+                                if (req.feed && hints.own.isEmpty()) withTimeoutOrNull(2_500) { req.hints?.first { it.own.isNotEmpty() } }
+                                val own = if (req.feed) req.hints?.value?.own.orEmpty().toList() else emptyList()
+                                val chosen = own.ifEmpty { null } ?: ranked?.map { it.url }?.ifEmpty { null }
                                     ?: withTimeoutOrNull(3_000) { choose() }?.map { it.url }?.ifEmpty { null } ?: found
-                                val which = if (req.feed) req.video ?: Feed.identity(chosen.first()) else null
-                                if (which != null && req.place != null) BrowserLine.alsoKnownAs(which, req.place)
                                 start(
                                     NewJob(
                                         url = chosen.first(), quality = quality, origin = Origin.STREAM, referer = req.url,
                                         pageTitle = name, userAgent = req.userAgent, fallbacks = chosen.drop(1),
                                         title = name, thumbnail = req.pageImage ?: quick?.image ?: preview?.thumbnail,
-                                        mediaReferer = MediaRequests.refererOf(chosen.first()), video = which,
+                                        mediaReferer = MediaRequests.refererOf(chosen.first()), video = video,
+                                        trace = if (checked != null) "${req.trace}\n중복 검사: $checked" else null, guess = req.feed && own.isEmpty(),
                                     ),
                                 )
                             }
@@ -264,7 +275,13 @@ private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, n
     val colors = MaterialTheme.colorScheme
     val p = (info as? InfoState.Ready)?.preview
     // While yt-dlp is still looking, the page's own title and picture stand in.
-    val title = photos?.title ?: p?.title?.takeIf { !ordinary } ?: name ?: Links.host(req.url)
+    // (A feed's address says nothing about the video; its name comes with the site's data.)
+    var waited by remember(req) { mutableStateOf(false) }
+    LaunchedEffect(req) {
+        delay(6_000)
+        waited = true
+    }
+    val title = photos?.title ?: p?.title?.takeIf { !ordinary } ?: name ?: (if (req.feed && !waited) "제목 찾는 중…" else Texts.short(req.video)) ?: Links.host(req.url)
     val picture = photos?.cover ?: p?.thumbnail ?: req.pageImage ?: quick?.image
     Row(verticalAlignment = Alignment.CenterVertically) {
         ThumbBox(netImage(picture), 128.dp, 72.dp, AppIcons.Movie, if (photos != null) null else (p?.duration ?: streamSeconds)?.let { durationText(it.toLong()) })

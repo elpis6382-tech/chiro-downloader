@@ -25,6 +25,7 @@ import io.github.apostolichiro.videodl.engine.Instagram
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.PageData
 import io.github.apostolichiro.videodl.engine.PageStreams
+import io.github.apostolichiro.videodl.engine.ShortTracker
 import io.github.apostolichiro.videodl.engine.Sniff
 import io.github.apostolichiro.videodl.engine.Streams
 import io.github.apostolichiro.videodl.engine.Titles
@@ -56,25 +57,32 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     private var pageNames: Titles.Page? = null
     /** Its name in the data the site sent for this very video. */
     private var apiName: String? = null
-    /** The og:title of each page: sites that change pages without reloading often leave the first one's in place. */
+    /** The og:title and the title of each page: sites that change pages without reloading often leave the first one's in place. */
     private var lastOg: Pair<String, String>? = null
+    private var lastDoc: Pair<String, String>? = null
 
-    /**
-     * The video on screen in a feed of short ones. [page]: the address of this very video ([url] can still be that
-     * of the first). [video]: its identity, null when it can't be told which one it is. [cur]: its source in the page.
-     */
-    data class Short(val page: String, val video: String?, val item: Feed.Item?, val cur: String) {
-        /** What [BrowserLine] knows it by. */
-        val place get() = video ?: "cur:$cur"
+    /** Which video of a feed of short ones is on screen: everything about them (address, name, streams) goes by this. */
+    private val tracker = ShortTracker()
+    val short = MutableStateFlow<ShortTracker.Short?>(null)
+    /** The heading next to that video. */
+    private var shortHead: String? = null
+    private var shortCheck: Job? = null
+    /** The address and the video that were asked about last, and how often. */
+    private var asking = ""
+    private var waits = 0
+
+    /** What is known of one video of a feed. A download sheet opened for it follows this, whatever the tab shows by then. */
+    class Known {
+        val name = MutableStateFlow<String?>(null)
+        val found = MutableStateFlow<List<String>>(emptyList())
+        val hints = MutableStateFlow(Streams.Hints())
     }
 
-    val short = MutableStateFlow<Short?>(null)
-    /** The videos of the feed, as far as the site's data has been seen. */
-    private val items = LinkedHashMap<String, Feed.Item>()
-    /** The first video that played at the address (its key, the video's source): the one the address is about. */
-    private var firstAt: Pair<String, String>? = null
-    private var shortCheck: Job? = null
-    private var waits = 0
+    private val knowns = object : LinkedHashMap<String, Known>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Known>?) = size > 60
+    }
+
+    fun known(video: String): Known = synchronized(knowns) { knowns.getOrPut(video) { Known() } }
     val progress = MutableStateFlow(100)
     val canGoBack = MutableStateFlow(false)
     val canGoForward = MutableStateFlow(false)
@@ -107,7 +115,13 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     val hints = MutableStateFlow(Streams.Hints())
     /** Goes up with every page, to tell answers that come too late. */
     @Volatile private var pageNo = 0
+    /** Goes up with every page that is loaded, but not when a feed goes on to its next video. */
+    private var loadNo = 0
     private var shortsApi: Job? = null
+    /** What the site was asked about its videos already. */
+    private val askedApis = mutableSetOf<String>()
+    /** Lists that may be those of the video on screen, or of another that is just as long. */
+    private var maybe: List<String> = emptyList()
     /** The streams of the page before, on sites that change pages without reloading: they aren't this page's. */
     private var previous: Set<String> = emptySet()
     private val streamLock = Any()
@@ -170,9 +184,7 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         view = null
         pending = null
         url.value = ""
-        short.value = null
-        items.clear()
-        firstAt = null
+        startFeed("")
         title.value = ""
         owner.barHidden.value = false
         progress.value = 100
@@ -191,6 +203,18 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
             previous = emptySet()
             forgetStreams()
         }
+        startFeed(url.value)
+    }
+
+    private fun startFeed(page: String) {
+        loadNo++
+        shortCheck?.cancel()
+        askedApis.clear()
+        synchronized(knowns) { knowns.clear() }
+        short.value = null
+        tracker.loaded(page)
+        onShort()
+        if (short.value != null) checkShort(600)
     }
 
     private fun forgetStreams() {
@@ -202,22 +226,27 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         shortsApi = null
         played = emptyList()
         written = emptyList()
+        maybe = emptyList()
         own = emptyList()
         seconds = null
-        show()
+        hints.value = Streams.Hints()
+        found.value = emptyList()
     }
 
     /** What the page says about itself now ([r]: og, head, doc, site). */
     private fun onNames(r: org.json.JSONObject) {
-        // Only the first video of a feed can be what its page calls itself.
         val s = short.value
-        if (s != null && s.video != Feed.idIn(url.value)?.let { Feed.identity(url.value, it) }) return
+        // Only the video of a feed that its address is about can be what the page calls itself.
+        if (s != null && (s.id == null || s.id != Feed.idIn(url.value))) return
         fun s(k: String) = r.optString(k).ifBlank { null }
-        val key = Links.normalize(url.value)
+        val key = s?.video ?: Links.normalize(url.value)
         val og = s("og")
         val old = og != null && lastOg?.let { it.second == og && it.first != key } == true
         if (og != null && !old) lastOg = key to og
-        pageNames = Titles.Page(if (old) null else og, s("head"), s("doc") ?: title.value, s("site"))
+        val doc = s("doc") ?: title.value
+        val oldDoc = s != null && lastDoc?.let { it.second == doc && it.first != key } == true
+        if (!oldDoc) lastDoc = key to doc
+        pageNames = Titles.Page(if (old) null else og, s("head"), if (oldDoc) null else doc, s("site"))
         named()
     }
 
@@ -225,86 +254,134 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         if (isHome || Web.isVideoSite(url.value)) return
         val host = Direct.hostOf(url.value)
         val s = short.value
-        // A feed's own names (og:title too) are often those of the first video, or of the feed.
-        val n = (if (Feed.isFeed(url.value)) Titles.clean(apiName, host) else null)
-            ?: Titles.pick(pageNames ?: Titles.Page(doc = title.value), apiName, host) ?: return
+        val page = pageNames
+        val n = when {
+            s == null -> Titles.pick(page ?: Titles.Page(doc = title.value), apiName, host)
+            // A feed's own names (og:title too) are often those of the first video, or of the feed: its data comes first.
+            s.id != null && s.id == tracker.first -> Titles.clean(tracker.item(s.id)?.title, host) ?: Titles.pick(page ?: Titles.Page(doc = title.value), null, host)
+            else -> Titles.clean(tracker.item(s.id)?.title, host) ?: Titles.pick(Titles.Page(page?.og, shortHead, page?.doc, page?.site), null, host)
+        } ?: return
+        if (s != null) known(s.video).name.value = n
         if (n == name.value) return
         name.value = n
-        if (s == null || s.video != null) Downloads.nameLater(owner.activity, s?.page ?: url.value, n, s?.video)
+        if (s?.video != Feed.NOBODY) Downloads.nameLater(owner.activity, s?.page ?: url.value, n, s?.video)
     }
 
     /** Looks (a little later) which video of the feed is on screen. */
     private fun checkShort(delayMs: Long) {
-        if (!Feed.isFeed(url.value)) {
-            short.value = null
-            return
-        }
-        if (delayMs > 0) shortCheck?.cancel()
-        val check = owner.scope.launch {
+        shortCheck?.cancel()
+        if (!Feed.isFeed(url.value)) return
+        shortCheck = owner.scope.launch {
             delay(delayMs)
-            whichShort()
+            while (whichShort()) delay(400)
         }
-        if (delayMs > 0) shortCheck = check
     }
 
     /** The same right now, for someone who is about to download it (waits a moment at most). */
     suspend fun settleShort() {
-        if (Feed.isFeed(url.value)) withTimeoutOrNull(700) { whichShort() }
+        // The address first: it can be ahead of what the app was told.
+        view?.url?.let(::follow)
+        if (Feed.isFeed(url.value)) withTimeoutOrNull(1_500) { while (whichShort()) delay(200) }
     }
 
-    private suspend fun whichShort() {
-        val v = view ?: return
-        val here = url.value
-        if (!Feed.isFeed(here)) return
-        val known = items.values.toList().takeLast(150)
-        val r = withContext(Dispatchers.IO) { BrowserLine.which(v, known) } ?: return
-        if (url.value != here || view !== v) return
+    /** The page is at [now], which nobody told the app yet. */
+    private fun follow(now: String) {
+        if (isHome || !now.startsWith("http") || Links.normalize(now) == Links.normalize(url.value) || Direct.originOf(now) != Direct.originOf(url.value)) return
+        onUrl(now)
+        readMeta(800)
+        findStreams(800)
+    }
+
+    /** Asks the page which video is on screen. True when that should be asked again in a moment. */
+    private suspend fun whichShort(): Boolean {
+        val v = view ?: return false
+        if (!Feed.isFeed(url.value)) return false
+        val load = loadNo
+        val r = withContext(Dispatchers.IO) { BrowserLine.which(v, tracker.known()) } ?: return false
+        if (view !== v || load != loadNo) return false
+        follow(r.optString("page"))
         val cur = r.optString("cur")
-        if (cur.isEmpty()) return
-        val key = Links.normalize(here)
-        if (firstAt?.first != key) {
-            // Some sites change the address first and the video a moment later: this is still the one before.
-            if (firstAt?.second == cur && waits < 3) {
-                waits++
-                checkShort(500)
-                return
-            }
+        if (cur.isEmpty() || short.value == null) return false
+        val about = tracker.address + " " + cur
+        if (about != asking) {
+            asking = about
             waits = 0
-            firstAt = key to cur
         }
-        val named = Feed.idIn(here)
-        // The page says which one it is; else the address does, for the first that played there.
-        val id = r.optString("item").ifEmpty { null } ?: named?.takeIf { firstAt == key to cur }
-        val item = id?.let { items[it] }
-        val now = Short(id?.let { Feed.pageOf(here, it) } ?: here, id?.let { Feed.identity(here, it) }, item, cur)
-        BrowserLine.seenAt(now.place, v, cur)
-        val before = short.value
-        if (now == before) return
-        short.value = now
-        val same = before != null && before.video == now.video && (now.video != null || before.cur == cur)
-        val urls = item?.let { usable(it.urls).map(Sniff::clean) }.orEmpty()
-        urls.forEach { MediaRequests.noteFoundIn(it, here) }
+        fun s(k: String) = r.optString(k).ifBlank { null }
+        val again = tracker.seen(ShortTracker.Seen(cur, s("item"), r.optInt("sure") == 1, s("list"), s("slot")), waits)
+        if (again) waits++
+        onShort()
+        // The rest is about what plays, which may not be the one that is meant.
+        if (tracker.now?.cur != cur) return again
+        shortHead = s("head")
         synchronized(streamLock) {
-            if (urls.isNotEmpty()) own = urls else if (!same && id != named) own = emptyList()
+            maybe = r.optJSONArray("maybe")?.let { a -> usable(List(a.length()) { a.getString(it) }) }.orEmpty().map(Sniff::clean)
             r.optDouble("secs", 0.0).takeIf { it > 0 }?.let { seconds = it }
             show()
         }
-        if (!same || item?.title != null) {
-            if (item?.title != null) apiName = item.title else if (id != named || !same && before != null) apiName = null
-            // Another video than the one the page was opened with: nothing of the page's names is about it.
-            if (id != named) pageNames = Titles.Page(head = r.optString("head").ifBlank { null })
-            if (!same && before != null) name.value = null
-            item?.cover?.let { c -> pageImage.value = runCatching { java.net.URL(java.net.URL(here), c).toString() }.getOrNull() }
-            named()
+        named()
+        return again
+    }
+
+    /** What [tracker] says now goes for everything shown and downloaded. */
+    private fun onShort() {
+        val now = tracker.now
+        val before = short.value
+        if (now == null) {
+            short.value = null
+            return
         }
+        val same = before?.video == now.video
+        val sure = usable(tracker.streams(now)).map(Sniff::clean).distinct()
+        sure.forEach { MediaRequests.noteFoundIn(it, url.value) }
+        synchronized(streamLock) {
+            if (!same) {
+                seconds = null
+                maybe = emptyList()
+            }
+            own = sure
+            short.value = now
+            show()
+        }
+        if (!same) {
+            name.value = null
+            shortHead = null
+            pageNames = null
+            pageImage.value = null
+        }
+        if (now.cur.isNotEmpty()) view?.let { BrowserLine.seenAt(now.video, it, now.cur) }
+        if (now.id != null && before != null && before.id == null && sure.any { Feed.identity(it) == before.video }) Downloads.identify(before.video, now.video)
+        tracker.item(now.id)?.cover?.let { c -> runCatching { java.net.URL(java.net.URL(url.value), c).toString() }.getOrNull()?.let { pageImage.value = it } }
+        named()
+        if (tracker.first != null && now.id != tracker.first) askShortsApi()
+    }
+
+    /** How the app knows which video is on screen, for the record. */
+    fun trace(): String {
+        val s = short.value ?: return ""
+        val item = tracker.item(s.id)
+        return "주소 번호 ${Feed.idIn(url.value) ?: "없음"}, 화면 번호 ${s.id ?: "모름"} (${s.how}), 기준 ${s.video}, " +
+            "사이트 목록의 제목 ${if (item?.title != null) "있음" else if (item != null) "없음" else "(목록에 없음)"}, 확실한 주소 ${tracker.streams(s).size}개, 아는 영상 ${tracker.known().size}개\n" +
+            "지나온 순서: " + tracker.log.joinToString(" · ")
     }
 
     /** Called with [streamLock]. */
     private fun show() {
         val here = Direct.hostOf(url.value)
-        val spare = if (own.isEmpty() && written.size <= Sniff.MAX_WRITTEN) written.filter { it !in played && Direct.hostOf(it) == here } else emptyList()
-        hints.value = Streams.Hints(own.toSet(), seconds, spare)
-        found.value = Sniff.merge(played, written, own)
+        val s = short.value
+        // In a feed nothing that is known to be another of its videos.
+        fun List<String>.mine() = if (s == null) this else filterNot { tracker.isOthers(it, s.video) }
+        val p = (maybe + played).distinct().mine()
+        val w = written.mine()
+        val spare = if (own.isEmpty() && w.size <= Sniff.MAX_WRITTEN) w.filter { it !in p && Direct.hostOf(it) == here } else emptyList()
+        val h = Streams.Hints(own.toSet(), seconds, spare)
+        val f = if (s != null && own.isNotEmpty()) own else Sniff.merge(p, w, own)
+        hints.value = h
+        found.value = f
+        if (s != null) known(s.video).let { k ->
+            if (f.isNotEmpty()) k.found.value = f
+            if (own.isNotEmpty() || k.hints.value.own.isEmpty()) k.hints.value = h
+        }
     }
 
     /** The page asked for [u] with [headers] (called from the WebView's own threads). */
@@ -348,20 +425,21 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
         try {
             val page = o.getString("page")
             if (o.has("moved")) {
-                // The address changed without a new page, in a way the browser didn't tell the app about.
-                val now = view?.url ?: return
-                if (o.optInt("main") == 1 && !isHome && Links.normalize(now) != Links.normalize(url.value) && Direct.originOf(now) == Direct.originOf(url.value)) {
-                    onUrl(now)
-                    readMeta(800)
-                    findStreams(800)
-                }
+                // The address changed without a new page, perhaps in a way the browser doesn't tell the app about.
+                if (o.optInt("main") == 1) follow(page)
                 return
             }
-            if (o.optString("cur").isNotEmpty()) checkShort(250)
+            o.optString("cur").takeIf { it.isNotEmpty() && short.value != null }?.let {
+                if (o.optInt("main") == 1) tracker.started(it)
+                checkShort(250)
+            }
             if (o.has("data")) {
                 val text = o.getString("data")
                 val from = o.optString("from")
-                owner.scope.launch { takeData(text, page, from, MediaRequests.Via.PAGE) }
+                val main = o.optInt("main") == 1
+                owner.scope.launch {
+                    if (Feed.isFeed(url.value)) takeFeed(text, if (main) page else url.value, from, MediaRequests.Via.PAGE) else takeData(text, page, from, MediaRequests.Via.PAGE)
+                }
                 return
             }
             // The answer of a page that was left in the meantime.
@@ -376,7 +454,7 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
             synchronized(streamLock) {
                 loaded.forEach { played = Sniff.add(played, it) }
                 written = (written + inPage.map(Sniff::clean)).distinct().take(24)
-                o.optDouble("seconds", 0.0).takeIf { it > 0 }?.let { seconds = it }
+                o.optDouble("seconds", 0.0).takeIf { it > 0 && short.value == null }?.let { seconds = it }
                 show()
             }
         } catch (_: Exception) {
@@ -386,58 +464,93 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     private fun usable(urls: List<String>) =
         urls.filter { Sniff.kind(it) == 2 && !AdBlock.blocks(android.net.Uri.parse(it).host ?: "") }
 
-    /** Streams in the data [text] that [from] answered to the page or frame at [page]. False when it has none for this page. */
-    private suspend fun takeData(text: String, page: String, from: String, via: MediaRequests.Via): Boolean {
+    /** Streams in the data [text] that [from] answered to the page or frame at [page]. */
+    private suspend fun takeData(text: String, page: String, from: String, via: MediaRequests.Via) {
         val no = pageNo
         val here = url.value
-        if (isHome || Web.isVideoSite(here)) return false
-        val feed = Feed.isFeed(here)
-        val (data, list) = withContext(Dispatchers.Default) { PageData.streams(text, page, from, here) to if (feed) Feed.items(text, page) else emptyList() }
-        if (list.isNotEmpty()) {
-            list.forEach { items[it.id] = it }
-            while (items.size > 300) items.remove(items.keys.first())
-            if (short.value?.item == null) checkShort(0)
-        }
-        // Someone swiped on: what the address is about isn't what is on screen.
-        val left = feed && short.value?.let { it.video != Feed.idIn(here)?.let { id -> Feed.identity(here, id) } } == true
-        if (no == pageNo && data.title != null && !left) {
+        if (isHome || Web.isVideoSite(here)) return
+        val data = withContext(Dispatchers.Default) { PageData.streams(text, page, from, here) }
+        if (no != pageNo) return
+        if (data.title != null) {
             apiName = data.title
             named()
         }
-        val mine = usable(data.own).map(Sniff::clean).let { if (left) emptyList() else it }
+        val mine = usable(data.own).map(Sniff::clean)
         val others = usable(data.others).map(Sniff::clean)
-        if (no != pageNo || (mine.isEmpty() && others.isEmpty())) return false
+        if (mine.isEmpty() && others.isEmpty()) return
         (mine + others).forEach { MediaRequests.noteFoundIn(it, page, via) }
         synchronized(streamLock) {
             if (mine.isNotEmpty()) own = mine
             written = (written + others).distinct().take(24)
             show()
         }
-        return mine.isNotEmpty()
     }
 
     /**
-     * On short-form pages the video's address only comes with a list their script asks for: the app asks for it
-     * too, as the page, so the button is there without waiting for the video. When the site doesn't answer the
-     * app, the page itself is made to ask once more, and [PageStreams.HOOK] reads along.
+     * The same for a feed: every video in it is kept with its own number, name and streams, whichever is on screen
+     * by now. [at]: the feed's address when the data came.
+     */
+    private suspend fun takeFeed(text: String, at: String, from: String, via: MediaRequests.Via) {
+        val load = loadNo
+        val (data, list) = withContext(Dispatchers.Default) { PageData.streams(text, at, from) to Feed.items(text, at) }
+        if (load != loadNo || short.value == null) return
+        val id = Feed.idIn(at)
+        val mine = usable(data.own).map(Sniff::clean)
+        val all = list.map { i -> i.copy(title = i.title ?: data.title?.takeIf { data.named && i.id == id }, urls = usable(i.urls).map(Sniff::clean)) }
+            .filterTo(mutableListOf()) { it.urls.isNotEmpty() }
+        // The entry has the address's number under another name, or a list without numbers was asked for with it.
+        if (id != null && mine.isNotEmpty() && all.none { it.id == id } && (data.named || (list.isEmpty() && tracker.item(id) == null))) {
+            all.removeAll { i -> i.urls.any { it in mine } }
+            all += Feed.Item(id, data.title, mine)
+        }
+        val others = if (all.isEmpty()) usable(data.others).map(Sniff::clean) else emptyList()
+        (mine + others).forEach { MediaRequests.noteFoundIn(it, at, via) }
+        val host = Direct.hostOf(at)
+        val nameless = Store.jobs.value.filter { it.video != null && Titles.clean(it.title) == null }.mapTo(mutableSetOf()) { it.video }
+        for (i in all) {
+            tracker.learn(i)
+            val video = Feed.identity(url.value, i.id)
+            val n = Titles.clean(i.title, host)
+            synchronized(knowns) { knowns[video] }?.let { k ->
+                if (n != null) k.name.value = n
+                k.found.value = i.urls
+                k.hints.value = k.hints.value.copy(own = i.urls.toSet())
+            }
+            if (n != null && video in nameless) Downloads.nameLater(owner.activity, at, n, video)
+        }
+        if (others.isNotEmpty()) synchronized(streamLock) { written = (written + others).distinct().take(24) }
+        onShort()
+        if (tracker.now?.id == null) checkShort(0)
+    }
+
+    /**
+     * On short-form pages the video's address and name only come with a list their script asks for: the app asks for
+     * the one of the video on screen too, as the page, so both are there whatever the page already had. When the site
+     * doesn't answer the app, the page itself is made to ask once more, and [PageStreams.HOOK] reads along.
      */
     private fun askShortsApi() {
-        val page = url.value
+        val s = short.value ?: return
+        val page = if (s.id != null) s.page else url.value
+        val id = Feed.idIn(page) ?: return
+        fun complete() = tracker.item(id)?.let { it.title != null && it.urls.isNotEmpty() } == true
+        if (complete()) return
         val api = PageData.shortsApi(page) ?: return
-        if (short.value?.let { it.video != null && it.item != null && it.item.id != Feed.idIn(page) } == true) return
-        if (shortsApi != null) return
+        if (!askedApis.add(api)) return
+        shortsApi?.cancel()
         shortsApi = owner.scope.launch {
             for (wait in longArrayOf(0, 1_500, 4_000)) {
                 delay(wait)
-                if (synchronized(streamLock) { own.isNotEmpty() }) return@launch
+                if (complete()) return@launch
                 val ua = view?.settings?.userAgentString
                 val text = withContext(Dispatchers.IO) { Direct.data(MediaRequests.source(api, page, ua)) }
-                if (text != null && takeData(text, page, api, MediaRequests.Via.API)) return@launch
+                if (text != null) takeFeed(text, page, api, MediaRequests.Via.API)
+                if (complete()) return@launch
                 view?.evaluateJavascript("fetch(" + org.json.JSONObject.quote(api) + ",{credentials:'include'}).catch(function(){})", null)
             }
         }
     }
 
+    /** The tab is at [u] now; the browser and the page both tell, sometimes twice. */
     internal fun onUrl(u: String) {
         if (u.isBlank() || u == "about:blank") return
         url.value = u
@@ -446,15 +559,22 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
             canGoForward.value = it.canGoForward()
         }
         val key = Links.normalize(u)
+        // In a feed: from here on this is the video that is meant, before anything else looks at it.
+        val other = tracker.moved(u)
         if (key == lookedUp) return
+        if (short.value != null && !other) {
+            // Still the same one, only something else in the address changed.
+            lookedUp = key
+            return
+        }
         // Another page (also when a site changes pages without reloading): the videos seen so far were the old page's.
         if (lookedUp != null) synchronized(streamLock) {
             previous = previous + played + written
             forgetStreams()
         }
         lookedUp = key
-        short.value = null
-        checkShort(400)
+        onShort()
+        checkShort(250)
         if (owner.current.value === this) owner.barHidden.value = false
         lookup?.cancel()
         info.value = null
@@ -485,8 +605,8 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
                 } catch (_: Exception) {
                     null
                 }
-                val swiped = short.value?.let { it.item != null && it.item.id != Feed.idIn(url.value) } == true
-                if (!swiped) pageImage.value = o?.optString("image")?.takeIf { it.startsWith("http") }
+                // In a feed that is the picture of the first one, or of the feed.
+                if (short.value?.let { it.id == null || it.id != tracker.first || tracker.item(it.id)?.cover != null } != true) pageImage.value = o?.optString("image")?.takeIf { it.startsWith("http") }
                 o?.let(::onNames)
             }
         }, delayMs)

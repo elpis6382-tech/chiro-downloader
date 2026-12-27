@@ -1,0 +1,230 @@
+package io.github.apostolichiro.videodl.engine
+
+/**
+ * Follows which video of a feed is on screen, and what is known about each of them. Sites do this in different ways:
+ * some change the address with every swipe (before or after the next video starts), some never do. The number in the
+ * address counts at once when it changes. When nothing says which video it is, it is unknown: never the one before.
+ */
+class ShortTracker {
+    /**
+     * [id]: the video's number, null when nothing says which one it is. [page]: the address of this very video.
+     * [video]: its identity, never that of another one. [cur]: its source in the page, "" while it isn't certain that
+     * what plays is this one. [how]: what said so.
+     */
+    data class Short(val id: String?, val page: String, val video: String, val cur: String, val how: String)
+
+    /** What the page says is on screen: the source [cur] of the video; [dom]: its number by what is around it ([sure]: by its stream); [list]: the playlist its player uses, when there's no doubt about it; [slot]: where on the page it is, with its length and the words there. */
+    data class Seen(val cur: String, val dom: String? = null, val sure: Boolean = false, val list: String? = null, val slot: String? = null)
+
+    @Volatile var address = ""
+        private set
+    @Volatile var now: Short? = null
+        private set
+    /** The video the page was opened with. */
+    var first: String? = null
+        private set
+    /** The site changes the address with every swipe: then that is what counts. */
+    var follows = false
+        private set
+
+    /** Which number every source turned out to have. */
+    private val sources = LinkedHashMap<String, String>()
+    /** Nothing was seen playing yet: what does first is what the page was opened with. */
+    private var fresh = true
+    /** Where the last one with a number was, and which that was. */
+    private var lastSlot: Pair<String, String>? = null
+    /** Where each number, and each source, was on the page. */
+    private val places = HashMap<String, String>()
+    /** The source that started playing last. */
+    private var latest = ""
+    /** The sources that started just before the address went on to a number: likely that number's. */
+    private val likely = HashMap<String, String>()
+    /** The sources the address did not follow: a player that started over. */
+    private val stayed = HashSet<String>()
+    /** The playlist of every source. */
+    private val listOf = LinkedHashMap<String, String>()
+    /** The playlists the player used for a video (by identity). */
+    private val played = LinkedHashMap<String, String>()
+    /** Whose stream is whose: [Feed.streamKey] to identity. */
+    private val owners = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val items = LinkedHashMap<String, Feed.Item>()
+    private val steps = ArrayDeque<String>()
+
+    /** What happened, oldest first, for the record. */
+    val log: List<String> get() = synchronized(steps) { steps.toList() }
+
+    private fun note(s: String) = synchronized(steps) {
+        if (steps.lastOrNull() != s) steps += s
+        while (steps.size > 12) steps.removeFirst()
+    }
+
+    fun item(id: String?): Feed.Item? = id?.let { items[it] }
+    fun known(): List<Feed.Item> = items.values.toList().takeLast(150)
+
+    /** A page was loaded. */
+    fun loaded(url: String) {
+        sources.clear()
+        fresh = true
+        lastSlot = null
+        latest = ""
+        likely.clear()
+        places.clear()
+        stayed.clear()
+        listOf.clear()
+        played.clear()
+        owners.clear()
+        items.clear()
+        follows = false
+        address = url
+        first = if (Feed.isFeed(url)) Feed.idIn(url) else null
+        synchronized(steps) { steps.clear() }
+        now = if (Feed.isFeed(url)) byAddress() else null
+        note("페이지 열림 ${first ?: "(번호 없음)"}")
+    }
+
+    /** The address changed without loading a page. True when another video is meant now. */
+    fun moved(url: String): Boolean {
+        if (url == address) return false
+        val before = if (Feed.isFeed(address)) Feed.idIn(address) else null
+        address = url
+        if (!Feed.isFeed(url)) {
+            now = null
+            return true
+        }
+        val id = Feed.idIn(url)
+        if (now != null && (id == null || id == before)) return false
+        if (before != null) {
+            follows = true
+            // Some sites start the next video first and change the address after that.
+            if (id != null && latest.isNotEmpty() && latest !in sources && latest !in stayed && taken(before)) likely[id] = latest
+        }
+        note("주소 $before→$id")
+        // At once: whatever still plays, this is the one the person went to.
+        now = byAddress()
+        return true
+    }
+
+    /** The source [cur] started playing. */
+    fun started(cur: String) {
+        latest = cur
+    }
+
+    /** Whether a source is known for [id], perhaps another than [cur]. */
+    private fun taken(id: String, cur: String? = null) = id in sources.values || likely[id]?.let { it != cur } == true
+
+    private fun byAddress(): Short {
+        val id = Feed.idIn(address) ?: return Short(null, address, Feed.NOBODY, "", "모름")
+        return Short(id, address, Feed.identity(address, id), "", "주소")
+    }
+
+    private fun remember(cur: String, id: String, list: String?) {
+        sources[cur] = id
+        while (sources.size > 200) sources.remove(sources.keys.first())
+        if (list != null) own(Feed.identity(address, id), list)
+    }
+
+    private fun own(video: String, list: String) {
+        played[video] = list
+        while (played.size > 200) played.remove(played.keys.first())
+        owners[Feed.streamKey(list)] = video
+    }
+
+    private fun settle(id: String, seen: Seen?, how: String) {
+        if (seen != null) {
+            remember(seen.cur, id, seen.list)
+            lastSlot = seen.slot?.let { it to id }
+            seen.slot?.let { places[id] = it }
+        }
+        now = Short(id, Feed.pageOf(address, id) ?: address, Feed.identity(address, id), seen?.cur ?: "", how)
+        note("화면 $id ($how)" + if (seen == null) ", 재생 중인 영상과는 못 맞춤" else "")
+    }
+
+    /** What plays has no number: its playlist is what tells it from others, or else its source in the page. */
+    private fun unknown(seen: Seen) {
+        val video = seen.list?.let(Feed::identity) ?: Feed.unknown(seen.cur)
+        if (seen.list != null) own(video, seen.list)
+        if (lastSlot?.first != seen.slot) lastSlot = null
+        now = Short(null, address, video, seen.cur, "모름")
+        note("화면: 번호를 모르는 영상")
+    }
+
+    /** Whether [a] and [b] (see [Seen.slot]) are different slides of the page for sure. */
+    private fun elsewhere(a: String?, b: String?): Boolean =
+        a != null && b != null && a.substringBefore('|').split(',').toSet().intersect(b.substringBefore('|').split(',').toSet()).isEmpty()
+
+    private fun longer(a: String?, b: String?): Boolean {
+        fun tenths(x: String?) = x?.split('|')?.getOrNull(1)?.toIntOrNull()
+        return kotlin.math.abs((tenths(a) ?: return false) - (tenths(b) ?: return false)) > 3
+    }
+
+    /** The number of the source [s], as far as it was seen before. */
+    private fun before(s: Seen): String? {
+        val byList = s.list?.let { owners[Feed.streamKey(it)] }?.takeIf { it.startsWith("id:") }?.substringAfterLast(':')
+        if (byList != null) return byList
+        // One source can get another video.
+        if (s.list != null && listOf[s.cur]?.let { Feed.sameStream(it, s.list) } == false) sources.remove(s.cur)
+        if (elsewhere(places[s.cur], s.slot)) sources.remove(s.cur)
+        // A player that starts over: a new source, and everything else is as it was.
+        return sources[s.cur] ?: lastSlot?.takeIf { s.slot != null && it.first == s.slot && (s.list == null || played[Feed.identity(address, it.second)]?.let { l -> Feed.differs(l, s.list) } != true) }?.second
+    }
+
+    /** True when this should be asked again in a moment ([waited]: how often it was already, for the same video at the same address). */
+    fun seen(s: Seen, waited: Int): Boolean {
+        if (s.cur.isEmpty() || !Feed.isFeed(address)) return false
+        latest = s.cur
+        val named = Feed.idIn(address)
+        val had = before(s)
+        if (s.list != null) listOf[s.cur] = s.list
+        if (s.slot != null) places[s.cur] = s.slot
+        if (places.size > 500) places.clear()
+        while (listOf.size > 200) listOf.remove(listOf.keys.first())
+        if (follows && named != null) {
+            val says = s.dom?.takeIf { s.sure } ?: had ?: s.dom
+            val theirs = item(named)?.urls.orEmpty() + listOfNotNull(played[Feed.identity(address, named)])
+            // A new source while the address's video has one already: it started over, or the address follows in a moment.
+            val late = says == null && taken(named, s.cur)
+            // What plays is another video than the one the address is about: by the list its player uses, or by its place and length.
+            val place = places[named] ?: likely[named]?.let { places[it] }
+            val other = (s.list != null && theirs.isNotEmpty() && theirs.all { Feed.differs(it, s.list) }) ||
+                (late && (elsewhere(place, s.slot) || longer(place, s.slot)))
+            when {
+                says == named -> settle(named, s, "주소와 화면")
+                // Give it a moment: often the one before still plays, or the address follows the video.
+                waited < (if (says == null && !late) 2 else 5) -> {
+                    if (says == null && !other && !late) settle(named, null, "주소") else if (says == null) unknown(s) else settle(named, null, "주소")
+                    return true
+                }
+                says == null && other -> unknown(s)
+                says == null -> {
+                    if (late) stayed += s.cur
+                    settle(named, s.takeIf { !late }, "주소")
+                }
+                s.sure -> settle(says, s, "영상 주소")
+                else -> settle(named, null, "주소")
+            }
+            return false
+        }
+        val id = s.dom?.takeIf { s.sure } ?: had ?: s.dom ?: named?.takeIf { fresh }
+        fresh = false
+        if (id != null) {
+            settle(id, s, if (id == s.dom) "화면" else if (id == had) "아까 본 영상" else "주소")
+            return false
+        }
+        unknown(s)
+        return waited < 2
+    }
+
+    /** What the site's data says about a video. */
+    fun learn(i: Feed.Item) {
+        val old = items.remove(i.id)
+        items[i.id] = if (old == null) i else Feed.Item(i.id, i.title ?: old.title, i.urls.ifEmpty { old.urls }, i.cover ?: old.cover, i.seconds ?: old.seconds)
+        while (items.size > 300) items.remove(items.keys.first())
+        i.urls.forEach { owners[Feed.streamKey(it)] = Feed.identity(address, i.id) }
+    }
+
+    /** The streams that are the video [s] for sure, those the site's data gives first. */
+    fun streams(s: Short): List<String> = (item(s.id)?.urls.orEmpty() + listOfNotNull(played[s.video])).distinct()
+
+    /** Whether [stream] is known to be another video than [video]. */
+    fun isOthers(stream: String, video: String): Boolean = owners[Feed.streamKey(stream)]?.let { it != video } == true
+}

@@ -49,6 +49,10 @@ data class NewJob(
     val mediaReferer: String? = null,
     /** Which video of a feed it is ([io.github.apostolichiro.videodl.engine.Feed.identity]); null elsewhere, where the page says it. */
     val video: String? = null,
+    /** In a feed: how the browser came to know which video it is, for the record. */
+    val trace: String? = null,
+    /** Nothing says for sure that [url] is this video's: the page is asked first. */
+    val guess: Boolean = false,
 )
 
 data class Job(
@@ -82,6 +86,8 @@ data class Job(
     val resume: Boolean = false,
     /** Which video of a feed it is, see [NewJob.video]. */
     val video: String? = null,
+    val trace: String? = null,
+    val guess: Boolean = false,
     val mediaReferer: String? = null,
 )
 
@@ -111,11 +117,10 @@ data class SheetRequest(
     val info: StateFlow<InfoState?>? = null,
     /** The page's own picture (og:image), shown until the lookup is done. */
     val pageImage: String? = null,
-    /** The page is a feed of short videos; [video] is the one on screen, if it is known which that is. */
+    /** The page is a feed of short videos; [video] is the identity of the one on screen, and [trace] how that is known. */
     val feed: Boolean = false,
     val video: String? = null,
-    /** What the browser calls the video on screen until then ([BrowserLine.seenAt]). */
-    val place: String? = null,
+    val trace: String? = null,
 )
 
 sealed interface EngineState {
@@ -254,7 +259,7 @@ object Store {
         val job = Job(
             id = UUID.randomUUID().toString(), url = n.url, quality = n.quality, createdAt = System.currentTimeMillis(),
             origin = n.origin, referer = n.referer, pageTitle = n.pageTitle, userAgent = n.userAgent, fallbacks = n.fallbacks,
-            title = n.title ?: n.pageTitle, thumbnail = n.thumbnail, mediaReferer = n.mediaReferer, video = n.video,
+            title = n.title ?: n.pageTitle, thumbnail = n.thumbnail, mediaReferer = n.mediaReferer, video = n.video, trace = n.trace, guess = n.guess,
         )
         _jobs.update { listOf(job) + it }
         save()
@@ -349,6 +354,8 @@ object Store {
         thumbnail?.let { put("thumbnail", it) }
         mediaReferer?.let { put("mediaReferer", it) }
         video?.let { put("video", it) }
+        trace?.let { put("trace", it) }
+        if (guess) put("guess", true)
         doneBytes?.let { put("doneBytes", it) }
         totalBytes?.let { put("totalBytes", it) }
         progress?.let { put("progress", it.toDouble()) }
@@ -382,6 +389,8 @@ object Store {
             resume = optBoolean("resume", false),
             mediaReferer = optString("mediaReferer").ifEmpty { null },
             video = optString("video").ifEmpty { null },
+            trace = optString("trace").ifEmpty { null },
+            guess = optBoolean("guess"),
         )
     } catch (_: Exception) {
         null

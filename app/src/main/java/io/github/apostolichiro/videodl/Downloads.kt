@@ -24,7 +24,7 @@ object Downloads {
             if (j.quality.audioOnly != quality.audioOnly) return@firstOrNull false
             if (j.status == Status.FAILED || j.status == Status.CANCELLED) return@firstOrNull false
             val jobKey = Links.normalize(j.url)
-            val same = if (video != null) sameVideo(j, video, streams) else jobKey == key ||
+            val same = if (video != null) sameVideo(j, video, streams) != null else jobKey == key ||
                 // The page again, after one of its streams was downloaded...
                 (origin != Origin.STREAM && j.origin == Origin.STREAM && j.referer?.let { Links.normalize(it) } == key) ||
                 // ...or a stream of a page that was downloaded as a whole.
@@ -40,8 +40,8 @@ object Downloads {
     fun nameLater(ctx: Context, page: String, name: String, video: String? = null) {
         val key = Links.normalize(page)
         for (j in Store.jobs.value) {
-            if (j.origin != Origin.STREAM || j.referer?.let(Links::normalize) != key || Titles.clean(j.title) != null) continue
-            if (j.video != null && j.video != video) continue
+            if (j.origin != Origin.STREAM || Titles.clean(j.title) != null) continue
+            if (if (video != null) j.video != video else j.video != null || j.referer?.let(Links::normalize) != key) continue
             Store.update(j.id, persist = true) { it.copy(title = name, pageTitle = name) }
             val f = j.files.singleOrNull()?.takeIf { j.status == Status.DONE } ?: continue
             val to = Engine.fileName(name) + "." + f.name.substringAfterLast('.', "mp4")
@@ -49,17 +49,18 @@ object Downloads {
         }
     }
 
-    /** Whether [j] is the video [video] of a feed. Downloads from before videos had identities are told by their streams. */
-    private fun sameVideo(j: Job, video: String, streams: List<String>): Boolean {
-        if (j.video == video) return true
-        if (j.video != null && !Feed.onlyStream(j.video) && !Feed.onlyStream(video)) return false
-        val keys = streams.map(Feed::mediaKey)
-        // Its fallbacks don't count: in a feed those can be the next videos.
-        return j.origin == Origin.STREAM && Feed.mediaKey(j.url) in keys
+    /** The video of a feed known as [before] turns out to be [now]. */
+    fun identify(before: String, now: String) {
+        Store.jobs.value.filter { it.video == before }.forEach { j -> Store.update(j.id, persist = true) { it.copy(video = now) } }
     }
 
+    /** Why [j] is the video [video] of a feed, or null when it isn't. */
+    fun sameVideo(j: Job, video: String, streams: List<String>): String? =
+        // (1.2.18 could give a video the number of the next one; those have a number but no trace.)
+        if (j.origin == Origin.STREAM && (j.video == null || j.trace != null)) Feed.sameAs(j.video, j.url, j.referer, video, streams) else null
+
     fun duplicateOf(ctx: Context, n: NewJob): Job? =
-        duplicateOf(ctx, n.url, n.quality, n.origin, n.referer, n.video, if (n.video != null) listOf(n.url) else emptyList())
+        duplicateOf(ctx, n.url, n.quality, n.origin, n.referer, n.video, if (n.video != null && !n.guess) listOf(n.url) else emptyList())
 
     /** Finished and still on the phone (as opposed to still downloading). */
     fun alreadyHave(ctx: Context, url: String, quality: Quality): Job? =

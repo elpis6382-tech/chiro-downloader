@@ -11,7 +11,7 @@ import org.json.JSONTokener
 object Feed {
     /** One video of a feed, as the site's data describes it. */
     data class Item(val id: String, val title: String?, val urls: List<String>, val cover: String? = null, val seconds: Double? = null) {
-        fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title ?: "").put("urls", JSONArray(urls)).put("cover", cover ?: "").put("secs", seconds ?: 0.0)
+        fun toJson(): JSONObject = JSONObject().put("id", id).put("title", title ?: "").put("urls", JSONArray(urls)).put("keyed", JSONArray(urls.filterNot { streamKey(it).startsWith("http") })).put("cover", cover ?: "").put("secs", seconds ?: 0.0)
     }
 
     private val address = Regex("""^(https?://)([^/?#]+)([^?#]*)(?:\?([^#]*))?""", RegexOption.IGNORE_CASE)
@@ -132,9 +132,66 @@ object Feed {
     /** The identity of the video [id] of the feed at [page]. */
     fun identity(page: String, id: String): String = "id:" + Links.host(page).lowercase() + ":" + id
 
-    /** The identity of a video whose id isn't known: its stream. */
-    fun identity(stream: String): String = "media:" + mediaKey(stream)
+    /** The identity of a video whose id isn't known: the list its player uses. */
+    fun identity(stream: String): String = "list:" + streamKey(stream)
 
-    /** One known only by its stream: which page shows it can't be told. */
-    fun onlyStream(video: String?): Boolean = video?.startsWith("media:") == true
+    /** One about which not even that is known: its source in the page. It is the same only there and then. */
+    fun unknown(cur: String): String = "cur:$cur"
+
+    /** Not seen at all yet: the same as nothing. */
+    const val NOBODY = "cur:"
+
+    /** One whose number isn't known: which page shows it can't be told. */
+    fun isUnnumbered(video: String?): Boolean = video != null && !video.startsWith("id:")
+
+    /** The number in an identity. */
+    fun numberOf(video: String?): String? = video?.takeIf { it.startsWith("id:") }?.substringAfterLast(':')
+
+    /** Whether a part of an address looks like it belongs to one video only: no words, sizes, bitrates or dates. */
+    private fun tells(part: String): Boolean = when {
+        part.isEmpty() -> false
+        part.all { it.isDigit() } -> part.length >= 4 && part !in setOf("1080", "1440", "2160", "4320") && !Regex("(19|20)\\d{2}(\\d{2}){0,2}|\\d+000").matches(part)
+        Regex("[a-z]{1,3}\\d+(p|k|0{3})?", RegexOption.IGNORE_CASE).matches(part) -> part.length >= 12
+        else -> part.length >= 8 && part.any { it.isDigit() } && part.any { it.isLetter() } || part.length >= 20
+    }
+
+    /**
+     * What tells a stream from others: its address without tokens. Some sites give all their videos the same address
+     * with another token; there it is the whole address.
+     */
+    fun streamKey(url: String): String {
+        val u = Sniff.clean(url)
+        val key = mediaKey(u)
+        val path = key.substringBefore('?').substringAfter('/', "").replace(Regex("""\.\w{2,4}$"""), "")
+        return if ('?' in key || path.split('/', '-', '_', '.', ',').any(::tells)) key else u
+    }
+
+    /** Whether two addresses are the same stream for sure. */
+    fun sameStream(a: String, b: String): Boolean = a == b || streamKey(a) == streamKey(b)
+
+    /** Whether two addresses are different videos for sure (qualities of one video lie side by side or below each other). */
+    fun differs(a: String, b: String): Boolean {
+        val (x, y) = streamKey(a) to streamKey(b)
+        if (x == y || x.startsWith("http") || y.startsWith("http")) return false
+        fun dir(k: String) = k.substringBefore('?').substringAfter('/', "").substringBeforeLast('/', "")
+        val (p, q) = dir(x) to dir(y)
+        return if (p == q) '?' in x && '?' in y else !(p + "/").startsWith("$q/") && !(q + "/").startsWith("$p/")
+    }
+
+    /**
+     * Why the download of [url] (known as [its], from [page]) is the video [video] with the streams [streams]; null
+     * when it isn't, or when that isn't certain: a video twice is better than one that can't be had.
+     */
+    fun sameAs(its: String?, url: String, page: String?, video: String, streams: List<String>): String? {
+        if (video == NOBODY) return null
+        if (its == video) return if (isUnnumbered(video)) "같은 영상 주소" else "같은 번호"
+        if (its != null && !isUnnumbered(its) && !isUnnumbered(video)) return null
+        val same = streams.any { sameStream(it, url) }
+        // Before videos had identities what was downloaded after swiping could be another video than its address says.
+        if (its == null) {
+            val opened = page?.let { p -> idIn(p)?.let { identity(p, it) } }
+            return if (same && opened == video) "같은 영상 주소와 페이지" else null
+        }
+        return if (same) "같은 영상 주소" else null
+    }
 }

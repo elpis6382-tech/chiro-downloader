@@ -328,13 +328,14 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
                         tab.settleShort()
                         tab.lookUpNow()
                         val s = tab.short.value
+                        val known = s?.let { tab.known(it.video) }
                         val ua = tab.view?.settings?.userAgentString
                         openSheet(
-                            if (Feed.isFeed(url)) SheetRequest(
-                                // As they are now: the feed may go on to the next video by itself.
-                                url = s?.page ?: url, origin = Origin.BROWSER, name = MutableStateFlow(tab.name.value), referer = s?.page ?: url, userAgent = ua,
-                                found = tab.found.value, live = if (tab.found.value.isEmpty()) tab.found else null, hints = MutableStateFlow(tab.hints.value),
-                                info = tab.info, pageImage = tab.pageImage.value, feed = true, video = s?.video, place = s?.place,
+                            if (s != null && known != null) SheetRequest(
+                                // All about this one video: the feed may go on to the next by itself.
+                                url = s.page, origin = Origin.BROWSER, name = known.name, referer = s.page, userAgent = ua,
+                                found = known.found.value, live = known.found, hints = known.hints,
+                                info = tab.info, pageImage = tab.pageImage.value, feed = true, video = s.video, trace = tab.trace(),
                             ) else SheetRequest(
                                 url = url, origin = Origin.BROWSER, pageTitle = Titles.clean(title), name = tab.name, referer = url, userAgent = ua,
                                 found = found, live = tab.found, hints = tab.hints, info = tab.info, pageImage = tab.pageImage.value,

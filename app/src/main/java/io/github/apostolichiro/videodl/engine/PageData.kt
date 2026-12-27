@@ -11,9 +11,9 @@ import org.json.JSONTokener
 object PageData {
     /**
      * [own]: the streams of the video the page is about, and [title] its name there. [others]: when that can't be
-     * told, everything found.
+     * told, everything found. [named]: the entry has the page's id in it (it isn't just the first of a list asked for with it).
      */
-    class Found(val own: List<String>, val others: List<String>, val title: String? = null)
+    class Found(val own: List<String>, val others: List<String>, val title: String? = null, val named: Boolean = false)
 
     private val address = Regex("""^(https?://[^/?#]+)([^?#]*)(?:\?([^#]*))?""", RegexOption.IGNORE_CASE)
     private val idName = Regex("""(^|_)(id|idx|no|seq|code)$""", RegexOption.IGNORE_CASE)
@@ -50,7 +50,7 @@ object PageData {
         val first = if (named == null && ids.isNotEmpty() && from != null && query(from)["id"] in ids) firstEntry(root, page) else null
         val own = named ?: first?.let { walk(it, page, emptySet()).urls.toList() } ?: emptyList()
         val title = if (own.isEmpty()) null else if (named != null) all.title else titleOf(first)
-        return Found(own, if (own.isEmpty()) all.urls.toList() else emptyList(), title)
+        return Found(own, if (own.isEmpty()) all.urls.toList() else emptyList(), title, named != null)
     }
 
     private val titleNames = listOf(

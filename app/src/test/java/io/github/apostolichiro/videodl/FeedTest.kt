@@ -53,13 +53,47 @@ class FeedTest {
 
     @Test
     fun theSameStreamWithAnotherTokenIsTheSameVideo() {
-        val a = Feed.identity("https://cdn.tv/78/items1.m3u8?token=abc&expires=1")
-        assertEquals(a, Feed.identity("https://CDN.tv/78/items1.m3u8?expires=2&token=def"))
-        assertNotEquals(a, Feed.identity("https://cdn.tv/79/items1.m3u8?token=abc&expires=1"))
+        val a = Feed.identity("https://cdn.tv/38678/items1.m3u8?token=abc&expires=1")
+        assertEquals(a, Feed.identity("https://CDN.tv/38678/items1.m3u8?expires=2&token=def"))
+        assertNotEquals(a, Feed.identity("https://cdn.tv/38679/items1.m3u8?token=abc&expires=1"))
         assertNotEquals(Feed.identity("https://cdn.tv/play.m3u8?id=1&sig=a"), Feed.identity("https://cdn.tv/play.m3u8?id=2&sig=a"))
-        assertTrue(Feed.onlyStream(a))
-        assertFalse(Feed.onlyStream(Feed.identity(page, "78")))
-        assertFalse(Feed.onlyStream(null))
+        assertTrue(Feed.isUnnumbered(a))
+        assertFalse(Feed.isUnnumbered(Feed.identity(page, "78")))
+        assertFalse(Feed.isUnnumbered(null))
         assertNull(Feed.idIn("https://shorts.site.tv/"))
+    }
+
+    @Test
+    fun oneAddressForAllVideosTellsNothing() {
+        fun same(a: String, b: String) = Feed.sameStream("https://cdn.tv/$a", "https://cdn.tv/$b")
+        assertTrue(same("a1b2c3d4e5f6/items1.m3u8?token=1", "a1b2c3d4e5f6/items1.m3u8?token=2"))
+        assertTrue(same("v/38662/items1.m3u8", "v/38662/items1.m3u8?token=2"))
+        assertTrue(same("play.m3u8?id=7&sig=a", "play.m3u8?id=7&sig=b"))
+        assertTrue(same("hls/items1.m3u8?token=1", "hls/items1.m3u8?token=1"))
+        // Only the token tells these apart.
+        for (generic in listOf("hls/items1.m3u8", "hls/2026/12/27/index.m3u8", "video/chunklist_b1200000.m3u8", "hls/index-f1-v1-a1.m3u8", "vod/1080/playlist_720p.m3u8", "20261227/master.m3u8"))
+            assertFalse(generic, same("$generic?token=1", "$generic?token=2"))
+        assertTrue(Feed.differs("https://cdn.tv/v/38662/master.m3u8", "https://cdn.tv/v/38663/master.m3u8"))
+        assertFalse(Feed.differs("https://cdn.tv/v/38662/master.m3u8", "https://cdn.tv/v/38662/720/index.m3u8"))
+        assertFalse(Feed.differs("https://cdn.tv/hls/master.m3u8?t=1", "https://cdn.tv/hls/master.m3u8?t=2"))
+    }
+
+    @Test
+    fun onlyTheSameVideoIsAlreadyThere() {
+        val list = "https://cdn.tv/v/38662/items1.m3u8"
+        val p = "https://shorts.site.tv/?id="
+        fun id(n: Int) = Feed.identity(p + 1, "$n")
+        assertEquals("같은 번호", Feed.sameAs(id(78), "$list?t=1", p + 78, id(78), emptyList()))
+        // Another number is another video, whatever its address looks like.
+        assertNull(Feed.sameAs(id(77), "$list?t=1", p + 77, id(78), listOf("$list?t=2")))
+        // Without a number: the stream says it.
+        assertEquals("같은 영상 주소", Feed.sameAs(Feed.identity("$list?t=1"), "$list?t=1", p + 77, id(78), listOf("$list?t=2")))
+        assertEquals("같은 영상 주소", Feed.sameAs(id(78), "$list?t=1", p + 78, Feed.identity("$list?t=2"), listOf("$list?t=2")))
+        val generic = "https://cdn.tv/hls/items1.m3u8"
+        assertNull(Feed.sameAs(id(77), "$generic?t=1", p + 77, Feed.identity("$generic?t=2"), listOf("$generic?t=2")))
+        assertNull(Feed.sameAs(Feed.NOBODY, "$list?t=1", p + 77, Feed.NOBODY, emptyList()))
+        // Older versions could take the video before for this one: only the one the page was opened with is certain.
+        assertNull(Feed.sameAs(null, "$list?t=1", p + 77, id(78), listOf("$list?t=2")))
+        assertEquals("같은 영상 주소와 페이지", Feed.sameAs(null, "$list?t=1", p + 77, id(77), listOf("$list?t=2")))
     }
 }
