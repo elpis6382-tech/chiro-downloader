@@ -3,7 +3,7 @@ package io.github.apostolichiro.videodl.engine
 /**
  * Follows which video of a feed is on screen, and what is known about each of them. Sites do this in different ways:
  * some change the address with every swipe (before or after the next video starts), some never do. The number in the
- * address counts at once when it changes, and stays the video's until something else is certain. Everything known about
+ * address counts at once when it changes, and stays the video's until the name on the screen says that it is another. Everything known about
  * a number is kept for when someone swipes back to it.
  */
 class ShortTracker {
@@ -14,8 +14,8 @@ class ShortTracker {
      */
     data class Short(val id: String?, val page: String, val video: String, val cur: String, val how: String)
 
-    /** What the page says is on screen: the source [cur] of the video; [dom]: its number by what is around it ([sure]: by its stream); [list]: the playlist its player uses, when there's no doubt about it; [slot]: where on the page it is, with its length and the words there; [away]: places that are still on the page, but out of sight. */
-    data class Seen(val cur: String, val dom: String? = null, val sure: Boolean = false, val list: String? = null, val slot: String? = null, val away: List<String> = emptyList())
+    /** What the page says is on screen: the source [cur] of the video; [dom]: its number by what is around it ([sure]: by its stream); [list]: the playlist its player uses, when there's no doubt about it; [slot]: where on the page it is, with its length and the words there; [away]: places that are still on the page, but out of sight. [byTitle]: [dom] was told by its name on the video; [shown]: all numbers whose names can be read there; [title]: the name that can be read there. */
+    data class Seen(val cur: String, val dom: String? = null, val sure: Boolean = false, val list: String? = null, val slot: String? = null, val away: List<String> = emptyList(), val byTitle: Boolean = false, val shown: Set<String> = emptySet(), val title: String? = null)
 
     @Volatile var address = ""
         private set
@@ -44,6 +44,8 @@ class ShortTracker {
     private var lastSlot: Pair<String, String>? = null
     /** Where each number, and each source, was on the page. */
     private val places = HashMap<String, String>()
+    /** The name that could be read on each number's video when it was certain which one that was. */
+    private val written = HashMap<String, String>()
     /** The source that started playing last. */
     private var latest = ""
     /** The sources that started just before the address went on to a number: likely that number's. */
@@ -81,6 +83,7 @@ class ShortTracker {
         latest = ""
         likely.clear()
         places.clear()
+        written.clear()
         stayed.clear()
         listOf.clear()
         played.clear()
@@ -149,6 +152,7 @@ class ShortTracker {
             remember(seen.cur, id, seen.list)
             lastSlot = seen.slot?.let { it to id }
             seen.slot?.let { places[id] = it }
+            seen.title?.let { written.putIfAbsent(id, it) }
         }
         now = Short(id, Feed.pageOf(address, id) ?: address, Feed.identity(address, id), seen?.cur ?: "", how)
         note("화면 $id ($how)" + if (seen == null) ", 재생 중인 영상과는 못 맞춤" else "")
@@ -157,11 +161,30 @@ class ShortTracker {
     /** What plays has no number: its playlist is what tells it from others, or else its source in the page. */
     private fun unknown(seen: Seen, because: String) {
         why = because
-        val video = seen.list?.let(Feed::identity) ?: Feed.unknown(seen.cur)
-        if (seen.list != null) own(video, seen.list)
+        val video = seen.title?.let { Feed.named(address, it) } ?: seen.list?.let(Feed::identity) ?: Feed.unknown(seen.cur)
+        if (seen.list != null && !Feed.isNamed(video)) own(video, seen.list)
         if (lastSlot?.first != seen.slot) lastSlot = null
         now = Short(null, address, video, seen.cur, "모름")
         note("번호 모름: $because")
+    }
+
+    /** Another video than the address's, without a number so far: known by the name that is written on it. */
+    private fun byName(s: Seen, named: String?): Boolean {
+        val video = s.title?.let { Feed.named(address, it) } ?: return false
+        why = if (named != null) "주소는 ${named}번 그대로인데 화면의 제목은 ${named}번의 제목이 아님" else "주소에 번호가 없음"
+        sources.remove(s.cur)
+        now = Short(null, address, video, s.cur, "화면 제목")
+        note("화면 제목으로 구별: ${s.title.take(30)}")
+        return true
+    }
+
+    /** Whether the video on screen carries the name the site gives [id]; null when that can't be told. */
+    private fun carries(id: String, s: Seen): Boolean? = when {
+        id in s.shown -> true
+        s.title == null -> null
+        written[id]?.let { Feed.named(address, it) != null && Feed.named(address, it) == Feed.named(address, s.title) } == true -> true
+        item(id)?.title == null && written[id] == null -> null
+        else -> false
     }
 
     /** Whether [a] and [b] (see [Seen.slot]) are different slides of the page for sure. */
@@ -201,40 +224,50 @@ class ShortTracker {
         if (s.slot != null) places[s.cur] = s.slot
         if (places.size > 500) places.clear()
         while (listOf.size > 200) listOf.remove(listOf.keys.first())
-        val says = if (had != null && had == named) had else s.dom?.takeIf { s.sure } ?: had ?: s.dom
+        val right = named?.let { carries(it, s) }
+        // One source can get another video: what is written on it now counts for more than what it was before.
+        val told = s.dom?.takeIf { s.sure || s.byTitle }
+        val says = if (right == true || (named != null && had == named && right == null)) named else told ?: had ?: s.dom
+        fun how(id: String) = if (id == told && s.byTitle) "화면 제목" else if (id == told) "사이트 데이터" else if (id == had) "아까 본 영상" else "화면"
         unsure = false
         why = ""
         if (named == null) {
-            if (says != null) settle(says, s, if (says == had) "아까 본 영상" else "화면") else unknown(s, "주소에 번호가 없고, 화면에서도 번호를 못 찾음")
             fresh = false
+            if (says != null) settle(says, s, how(says)) else if (!byName(s, null)) unknown(s, "주소에 번호가 없고, 화면에서도 번호와 제목을 못 찾음")
             return says == null && waited < 2
         }
         val first = fresh && !follows
         fresh = false
+        val other = says != null && says != named
+        val wrong = right == false
         // A new source while the address's video has one already: it started over, or the address follows in a moment.
         val late = says == null && taken(named, s.cur)
         val place = places[named]
-        // Another video for sure: the slide of the address's one was swiped away, or (on sites whose address never
-        // changes) it is as long as another video.
-        val left = !first && (away(place, s) || (!follows && late && longer(place, s.slot)))
+        // It looks like another video: the slide of the address's one was swiped away, or it is as long as another.
+        val left = !first && right != true && (away(place, s) || (!follows && late && longer(place, s.slot)))
         when {
-            says == named || first -> settle(named, s, if (says == named) "주소와 화면" else "주소")
-            // On sites that don't change the address, what is written around the video is all there is.
-            says != null && !follows -> settle(says, s, if (says == had) "아까 본 영상" else "화면")
-            still && left -> {
-                unknown(s, "주소는 ${named}번 그대로인데 화면은 다른 영상으로 넘어감")
-                return waited < 2
+            says == named || (first && !(other && wrong)) -> {
+                settle(named, s, if (right == true) "주소와 화면 제목" else if (says == named) "주소와 화면" else "주소")
+                // Its name often is written there a moment later. It tells this one from the next.
+                return s.title == null && written[named] == null && waited < 4
             }
+            // Sites whose address stays while people swipe on: what is on screen has another number.
+            !follows && other && (left || wrong || sources[s.cur].let { it != null && it != named }) -> settle(says!!, s, how(says))
+            still && left && wrong && says == null && byName(s, named) -> return waited < 2
             // Give it a moment: often the one before still plays, or the address follows the video. Until then it is the address's.
             waited < (if (says == null && (!late || samePlace(place, s.slot)) && !left) 2 else if (left && !follows) 3 else 5) -> {
                 settle(named, null, "주소")
-                unsure = says != null || left || (late && !samePlace(place, s.slot))
+                unsure = other || left || (late && !samePlace(place, s.slot))
                 return true
             }
-            left && s.sure && says != null -> settle(says, s, "영상 주소")
-            left && says == null -> {
+            left && other && told != null -> settle(says!!, s, how(says))
+            left -> {
                 still = !follows
-                unknown(s, "주소는 ${named}번 그대로인데 화면은 다른 영상으로 넘어감")
+                // Only the site's own name for the number can prove the address wrong. Without that proof the address counts.
+                if (!wrong || !byName(s, named)) {
+                    settle(named, null, "주소")
+                    why = "화면이 다른 쇼츠로 넘어간 것 같지만 제목으로 확인하지 못해 주소의 번호를 씀"
+                }
             }
             says == null -> {
                 if (late) stayed += s.cur
@@ -250,7 +283,7 @@ class ShortTracker {
     /** What the site's data says about a video. */
     fun learn(i: Feed.Item) {
         val old = items.remove(i.id)
-        items[i.id] = if (old == null) i else Feed.Item(i.id, i.title ?: old.title, i.urls.ifEmpty { old.urls }, i.cover ?: old.cover, i.seconds ?: old.seconds)
+        items[i.id] = if (old == null) i else Feed.Item(i.id, (if (i.urls.isEmpty()) old.title ?: i.title else i.title ?: old.title), i.urls.ifEmpty { old.urls }, i.cover ?: old.cover, i.seconds ?: old.seconds)
         while (items.size > 300) items.remove(items.keys.first())
         i.urls.forEach { owners[Feed.streamKey(it)] = Feed.identity(address, i.id) }
     }

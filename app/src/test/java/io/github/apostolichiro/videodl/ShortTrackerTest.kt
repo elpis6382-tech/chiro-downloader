@@ -27,7 +27,7 @@ class ShortTrackerTest {
     @Test
     fun theAddressCountsAtOnce() {
         val t = open()
-        assertEquals(0, t.watch(Seen("blob:a")))
+        assertEquals(0, t.watch(Seen("blob:a", title = "제목 77")))
         assertEquals("blob:a", t.now!!.cur)
         assertTrue(t.moved(url(78)))
         // Before anything of the new video was seen: already the new one, and not tied to what still plays.
@@ -154,56 +154,102 @@ class ShortTrackerTest {
         assertEquals("blob:b", t.now!!.cur)
     }
 
-    @Test
-    fun anAddressThatFallsBehind() {
-        val t = open()
-        listOf(77, 78, 79).forEach { t.learn(item(it)) }
-        t.watch(Seen("blob:a", list = list(77), slot = "1|200|"))
-        t.moved(url(78))
-        t.watch(Seen("blob:b", list = list(78, 2), slot = "2|200|"))
-        assertEquals("blob:b", t.now!!.cur)
-        // The site forgot to change the address. The slide of 78 is out of sight, and the stream says it is 79.
-        t.watch(Seen("blob:c", dom = "79", sure = true, list = list(79), slot = "3|200|", away = listOf("1", "2")))
-        assertEquals(at(79), t.now!!.video)
-        // One the site's data didn't have: not 78 for sure, and it says why.
-        t.watch(Seen("blob:d", list = list(5), slot = "4|200|", away = listOf("1", "2", "3")))
-        assertNull(t.now!!.id)
-        assertEquals(Feed.identity(list(5, 9)), t.now!!.video)
-        assertTrue("78번" in t.why)
-        // Back at 78, whose slide is in sight again.
-        t.watch(Seen("blob:b", slot = "2|200|", away = listOf("1", "3", "4")))
-        assertEquals(at(78), t.now!!.video)
+    /** What the page tells about slide [n], with the title [title] written on it. */
+    private fun slide(cur: String, n: Int, title: String?, known: Set<Int> = setOf(77, 78, 79)) = known.filter { "제목 $it" == title }.map { "$it" }.let { ids ->
+        Seen(cur, dom = ids.singleOrNull(), byTitle = ids.isNotEmpty(), shown = ids.toSet(), title = title, slot = "$n|200|", away = (1..9).filter { it != n }.map { "$it" })
     }
 
     @Test
-    fun anAddressThatNeverChanges() {
+    fun theReportedOne() {
+        // The address stays "?id=77" while people swipe on, and every player is a new blob.
         val t = open()
-        t.watch(Seen("blob:a", list = list(77), slot = "1|200|"))
+        t.learn(item(77)); t.learn(item(78))
+        t.watch(slide("blob:a", 1, "제목 77"))
         assertEquals(at(77), t.now!!.video)
-        // Nothing says which one it is, but the first was swiped away: unknown, not the first.
-        t.watch(Seen("blob:b", slot = "2|200|", away = listOf("1")))
-        assertNull(t.now!!.id)
+        // The name on the screen is the one the site gives 78.
+        t.watch(slide("blob:b", 2, "제목 78"))
+        assertEquals(at(78), t.now!!.video)
+        assertTrue(t.now!!.page.contains("id=78"))
+        assertEquals("blob:b", t.now!!.cur)
+        // One the site's data didn't have yet: certainly not 77, and known by its name, never by its blob.
+        t.watch(slide("blob:c", 3, "처음 보는 쇼츠"))
+        assertEquals("name:shorts.site.tv:처음보는쇼츠", t.now!!.video)
+        assertTrue("77번" in t.why)
+        t.watch(slide("blob:c2", 3, "처음 보는  쇼츠!"))
+        assertEquals("name:shorts.site.tv:처음보는쇼츠", t.now!!.video)
+        // Then its data comes.
+        t.learn(Feed.Item("80", "처음 보는 쇼츠", listOf(list(80))))
+        t.watch(slide("blob:c2", 3, "처음 보는 쇼츠").copy(dom = "80", byTitle = true, shown = setOf("80")))
+        assertEquals(at(80), t.now!!.video)
+        // And back.
+        t.watch(slide("blob:a9", 1, "제목 77"))
+        assertEquals(at(77), t.now!!.video)
+        assertEquals("", t.why)
+    }
+
+    @Test
+    fun withoutProofTheAddressCounts() {
+        val t = open()
+        // The site said nothing about 77: whatever the slides do, the address's number stays.
+        val seen = mutableSetOf<String?>()
+        for ((n, title) in listOf(1 to null, 2 to "무엇인가 다른 제목", 3 to null)) {
+            var w = 0
+            do { val again = t.seen(slide("blob:$n", n, title, emptySet()), w++); seen += t.now!!.video } while (again)
+        }
+        // (The first one had no name to compare with.)
+        assertEquals(setOf<String?>(at(77)), seen)
+        assertTrue(t.why.isNotEmpty())
+        // What plays isn't taken for 77's, so 77 itself is fetched by its number.
+        assertEquals("", t.now!!.cur)
+        // The site's name for 77 comes, and it isn't what is written there.
+        t.learn(item(77))
+        t.watch(slide("blob:2", 2, "무엇인가 다른 제목", emptySet()))
+        assertEquals("name:shorts.site.tv:무엇인가다른제목", t.now!!.video)
+    }
+
+    @Test
+    fun theNameOnTheFirstOneIsProofToo() {
+        // The site's data is of no use at all, but the names can be read.
+        val t = open()
+        assertTrue(t.seen(slide("blob:a", 1, null, emptySet()), 0))
+        t.watch(slide("blob:a", 1, "골목길 고양이", emptySet()))
+        assertEquals(at(77), t.now!!.video)
+        t.watch(slide("blob:b", 2, "옥상 정원", emptySet()))
+        assertEquals("name:shorts.site.tv:옥상정원", t.now!!.video)
+        t.watch(slide("blob:a5", 1, "골목길 고양이", emptySet()))
+        assertEquals(at(77), t.now!!.video)
+        assertEquals("blob:a5", t.now!!.cur)
+    }
+
+    @Test
+    fun aSiteWhoseAddressFollowsKeepsToIt() {
+        val t = open()
+        listOf(77, 78, 79).forEach { t.learn(item(it)) }
+        t.watch(slide("blob:a", 1, "제목 77"))
+        t.moved(url(78))
+        // The slide before is still there for a moment.
+        assertTrue(t.seen(slide("blob:a", 1, "제목 77"), 0))
+        assertEquals(at(78), t.now!!.video)
+        t.watch(slide("blob:b", 2, "제목 78"))
+        assertEquals("blob:b", t.now!!.cur)
+        // A text on the video that isn't its name changes nothing.
+        t.watch(slide("blob:b2", 2, "이어서 재생할까요"))
+        assertEquals(at(78), t.now!!.video)
+        // Once the site forgets to change its address.
+        t.watch(slide("blob:c", 3, "제목 79"))
+        assertEquals(at(79), t.now!!.video)
+    }
+
+    @Test
+    fun anAddressWithoutANumber() {
+        val t = ShortTracker().apply { loaded("https://shorts.site.tv/") }
+        t.watch(slide("blob:a", 1, "이름만 있는 쇼츠", emptySet()))
+        assertEquals("name:shorts.site.tv:이름만있는쇼츠", t.now!!.video)
+        t.watch(Seen("blob:b"))
         assertEquals(Feed.unknown("blob:b"), t.now!!.video)
-        // Its list tells it from others.
-        t.watch(Seen("blob:c", list = list(9), slot = "3|200|", away = listOf("1", "2")))
-        assertEquals(Feed.identity(list(9, 2)), t.now!!.video)
-        // One place for all of them: the length says it.
-        t.watch(Seen("blob:e", slot = "1|330|"))
-        assertNull(t.now!!.id)
-        // What the page has written around the video says it, and it is remembered.
-        t.watch(Seen("blob:d", dom = "80", slot = "4|200|", away = listOf("1")))
-        assertEquals(at(80), t.now!!.video)
-        assertTrue(t.now!!.page.contains("id=80"))
-        t.watch(Seen("blob:d", slot = "4|200|", away = listOf("1")))
-        assertEquals(at(80), t.now!!.video)
-        // The first one again, with a new source: its list says so.
-        t.watch(Seen("blob:a2", list = list(77, 2), slot = "1|200|"))
-        assertEquals(at(77), t.now!!.video)
-        // One source for all, seen on another slide.
-        val u = open()
-        u.watch(Seen("blob:x", slot = "1|200|"))
-        u.watch(Seen("blob:x", slot = "2|200|", away = listOf("1")))
-        assertNull(u.now!!.id)
+        // A number that turns up counts at once.
+        t.moved(url(38))
+        assertEquals(at(38), t.now!!.video)
     }
 
     @Test

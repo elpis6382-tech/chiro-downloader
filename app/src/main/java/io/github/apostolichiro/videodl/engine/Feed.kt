@@ -83,7 +83,9 @@ object Feed {
 
     private fun item(o: JSONObject, page: String): Item? {
         val urls = PageData.urlsOf(o, page)
-        if (urls.isEmpty() || urls.size > MANY) return null
+        // Its number and its name are worth something without an address too.
+        if (urls.isEmpty()) return if (!PageData.isTitled(o)) null else PageData.VIDEO_IDS.firstNotNullOfOrNull { k -> text(o.opt(k)) }?.let { id -> PageData.titleOf(o)?.let { Item(id, it, emptyList(), coverOf(o, 0), secondsOf(o, 0)) } }
+        if (urls.size > MANY) return null
         // Without an id of its own it may hold one video that has one; more than that is a list.
         val id = idOf(o) ?: o.keys().asSequence().mapNotNull { o.opt(it) as? JSONObject }.filter { PageData.urlsOf(it, page).isNotEmpty() }.toList()
             .singleOrNull()?.let(::idOf) ?: return null
@@ -94,7 +96,9 @@ object Feed {
     private fun idOf(o: JSONObject): String? =
         o.keys().asSequence().filter { idName.containsMatchIn(it) && !otherId.containsMatchIn(it) }
             .sortedBy { k -> listOf("items_id", "id", "item_id", "video_id", "short_id").indexOf(k.lowercase()).let { if (it < 0) 99 else it } }
-            .firstNotNullOfOrNull { k -> (o.opt(k) as? String ?: (o.opt(k) as? Number)?.toString())?.trim()?.takeIf { it.isNotEmpty() && it != "0" && it.length <= 64 } }
+            .firstNotNullOfOrNull { k -> text(o.opt(k)) }
+
+    private fun text(v: Any?): String? = (v as? String ?: (v as? Number)?.toString())?.trim()?.takeIf { it.isNotEmpty() && it != "0" && it.length <= 64 }
 
     private fun coverOf(o: JSONObject, depth: Int): String? {
         val keys = o.keys().asSequence().toList()
@@ -135,7 +139,12 @@ object Feed {
     /** The identity of a video whose id isn't known: the list its player uses. */
     fun identity(stream: String): String = "list:" + streamKey(stream)
 
-    /** One about which not even that is known: its source in the page. It is the same only there and then. */
+    /** One whose number isn't known, but the name that is written on it is. */
+    fun named(page: String, title: String): String? = title.lowercase().filter { it.isLetterOrDigit() }.takeIf { it.length > 3 }?.let { "name:" + Direct.hostOf(page) + ":" + it.take(80) }
+
+    fun isNamed(video: String?): Boolean = video?.startsWith("name:") == true
+
+    /** One about which nothing is known at all: its source in the page. It is the same only there and then. */
     fun unknown(cur: String): String = "cur:$cur"
 
     /** Not seen at all yet: the same as nothing. */
@@ -184,7 +193,7 @@ object Feed {
      */
     fun sameAs(its: String?, url: String, page: String?, video: String, streams: List<String>): String? {
         if (video == NOBODY) return null
-        if (its == video) return if (isUnnumbered(video)) "같은 영상 주소" else "같은 번호"
+        if (its == video) return if (isNamed(video)) "같은 제목" else if (isUnnumbered(video)) "같은 영상 주소" else "같은 번호"
         if (its != null && !isUnnumbered(its) && !isUnnumbered(video)) return null
         val same = streams.any { sameStream(it, url) }
         // Before videos had identities what was downloaded after swiping could be another video than its address says.

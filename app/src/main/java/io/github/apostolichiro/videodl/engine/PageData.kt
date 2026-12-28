@@ -26,14 +26,14 @@ object PageData {
      * Short-form pages (shorts.site/?id=...) hold no video address at all: it comes with the list their script asks
      * for. This is that request, or null for other pages.
      */
-    fun shortsApi(page: String): String? {
+    fun shortsApi(page: String, number: Int = 1): String? {
         val m = address.find(page) ?: return null
         val site = m.groupValues[1]
         if (!site.substringAfter("://").startsWith("shorts.", ignoreCase = true) || m.groupValues[2].trim('/').isNotEmpty()) return null
         val q = query(page)
         val id = q["id"]?.ifEmpty { null } ?: return null
         val ids = q["ids"]?.ifEmpty { null } ?: id
-        return "$site/__api/?_Action=short&_Method=collection&page=1&limit=10&id=$id&ids=$ids&media_sdk=1&ads=1"
+        return "$site/__api/?_Action=short&_Method=collection&page=$number&limit=10&id=$id&ids=$ids&media_sdk=1&ads=1"
     }
 
     /** The .m3u8 addresses in [text], the answer to [from], for the page at [page] (or in a frame of the page at [top]). */
@@ -86,9 +86,11 @@ object PageData {
         } catch (_: Exception) {
             return null
         }
-        for ((name, id) in asked) entryWith(root, name, id)?.let { titleOf(it) }?.let { return it }
+        for ((name, id) in asked) if (!name.equals("id", true)) entryWith(root, name, id)?.let { titleOf(it) }?.let { return it }
+        // "?id=38" and "items_id": 38 are the same.
+        for (id in asked.values) for (name in VIDEO_IDS) entryWith(root, name, id)?.takeIf(::isTitled)?.let { titleOf(it) }?.let { return it }
         // An "id" alone can be anything's: there it takes a title, not just any name.
-        for (id in asked.values) entryWith(root, "id", id)?.takeIf { e -> e.keys().asSequence().any { titleNames[0].containsMatchIn(it) || it.equals("items_name", true) } }?.let { titleOf(it) }?.let { return it }
+        for (id in asked.values) entryWith(root, "id", id)?.takeIf(::isTitled)?.let { titleOf(it) }?.let { return it }
         return null
     }
 
@@ -98,6 +100,14 @@ object PageData {
             ?: v.keys().asSequence().toList().firstNotNullOfOrNull { entryWith(v.opt(it), name, id) }
         else -> null
     }
+
+    /** It says that its name is a video's: comments and people have an id and a "name" too. */
+    internal fun isTitled(o: JSONObject) = o.keys().asSequence().any { titleNames[0].containsMatchIn(it) && !notTheVideo.containsMatchIn(it) || videoName.matches(it) }
+
+    private val videoName = Regex("""(items?|video|short|contents?)_?name""", RegexOption.IGNORE_CASE)
+
+    /** What data calls the number of a video, and nothing else. */
+    internal val VIDEO_IDS = listOf("items_id", "item_id", "video_id", "short_id", "itemsId", "itemId", "videoId", "shortId")
 
     private const val MANY = 4
 

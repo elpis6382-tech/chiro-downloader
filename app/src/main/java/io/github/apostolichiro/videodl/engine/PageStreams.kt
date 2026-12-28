@@ -387,16 +387,90 @@ object PageStreams {
   function away() {
     return Array.from(slides.keys()).filter(function(n) { var e = slides.get(n).deref(); return e && e.isConnected && e.getBoundingClientRect().height > 0 && area(e) < innerWidth * innerHeight / 10; }).map(String);
   }
+  // Only letters and digits count when names are compared.
+  function norm(t) { return String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ''); }
+  // What can be read on (or right next to) the video [v]: blocks of text ({t, e}), top to bottom.
+  function writtenOn(v) {
+    var b = v.getBoundingClientRect(), l = Math.max(b.left, 0), r = Math.min(b.right, innerWidth), o = Math.max(b.top, 0), u = Math.min(Math.max(b.bottom, o + 200) + 80, innerHeight);
+    var walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), n = 0, t, out = [], of = new Map();
+    while ((t = walk.nextNode()) && n++ < 6000) {
+      if (!t.data.trim()) continue;
+      var e = t.parentElement, c, x, y;
+      if (!e || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE)$/.test(e.tagName)) continue;
+      c = e.getBoundingClientRect(); x = (c.left + c.right) / 2; y = (c.top + c.bottom) / 2;
+      if (c.width < 2 || c.height < 2 || x < l || x > r || y < o || y > u) continue;
+      while (e.parentElement && getComputedStyle(e).display === 'inline' && !/^(BUTTON|A)$/.test(e.tagName)) e = e.parentElement;
+      if (e.checkVisibility && !e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
+      if (of.has(e)) of.get(e).t += t.data; else { c = {t: t.data, e: e}; of.set(e, c); out.push(c); }
+    }
+    return out;
+  }
+  // The text among those that is most likely the video's name.
+  function nameAmong(texts, v) {
+    var best = '', top = 2, b = v.getBoundingClientRect();
+    texts.forEach(function(x) {
+      var t = x.t.replace(/\s+/g, ' ').trim().replace(/\s*(…|\.\.\.)?\s*더\s*보기$/, '').replace(/(\s*#[^\s#]+)+$/, ''), n = norm(t), s = 0, e = x.e, c = getComputedStyle(e), k;
+      if (n.length < 4 || t.length > 160 || /^[@#]/.test(t) || !/\p{L}{2}/u.test(t)) return;
+      if (/^[\d.,:\s]*(천|만|억|k|m|회|명|개|분|초|시간|일|주|달|개월|년)?\s*(전|조회|재생)?$/i.test(t) || /^(좋아요|싫어요|댓글|공유|신고|저장|구독|팔로우|팔로잉|더\s?보기|로그인|회원가입|광고|추천|검색|음소거|소리|재생|다음|이전|닫기|홈|쇼츠|전체\s?화면|다운로드)[\s\d.,천만]*$/.test(t)) return;
+      if (e.closest('button,[role="button"],nav,header,footer,form,select,label,[class*="comment" i],[class*="toast" i]')) s -= 5;
+      for (var i = 0, p = e; p && i < 3; p = p.parentElement, i++) {
+        k = (p.className && p.className.baseVal === undefined ? p.className : '') + ' ' + p.id;
+        if (/title|subject|(^|[\s_-])tit([\s_-]|$)/i.test(k)) s += 6 - i; else if (/desc|caption|text|cont/i.test(k)) s += 2;
+        if (/nick|user|author|channel|writer|upload|profile|time|date|count/i.test(k)) s -= 6 - i;
+      }
+      if (/^H[1-4]$/.test(e.tagName)) s += 5;
+      s += parseFloat(c.fontSize) / 6 + (+c.fontWeight >= 600 ? 1 : 0) + Math.min(n.length, 24) / 8;
+      if ((e.getBoundingClientRect().top - b.top) > b.height / 2) s += 1;
+      if (s > top) { top = s; best = t; }
+    });
+    return best;
+  }
+  // The entry of the site's data that its framework has tied to one of [els] (the nearest first): {id, title}.
+  function entryOf(els) {
+    function dig(roots) {
+      var out = {}, seen = new Set(), next = roots.map(function(r) { return [r, 0]; }), n = 0;
+      while (next.length && n++ < 400) {
+        var q = next.shift(), o = q[0];
+        if (!o || typeof o !== 'object' || seen.has(o) || o instanceof Node || o === window) continue;
+        seen.add(o);
+        var id = o.items_id || o.item_id || o.video_id || o.short_id, title = o.items_name || o.title || o.subject || o.name;
+        if (!id && o.id && title && (o.play_addr || o.video || o.items_serial || o.duration || o.cover || o.thumb || o.thumbnail)) id = o.id;
+        if (id && typeof id !== 'object') { if (!out[id]) out[id] = typeof title === 'string' ? title : ''; continue; }
+        if (q[1] < 4) Object.keys(o).slice(0, 60).forEach(function(k) { if (!/^(_owner|return|child|sibling|stateNode|alternate|\x24(parent|root|refs|el))$/.test(k)) try { next.push([o[k], q[1] + 1]); } catch (e) {} });
+      }
+      return out;
+    }
+    for (var i = 0; i < els.length; i++) {
+      var roots = [], e = els[i];
+      try {
+        Object.keys(e).forEach(function(k) {
+          if (/^__reactProps/.test(k)) roots.push(e[k]);
+          else if (/^__reactFiber|^__reactInternalInstance/.test(k)) for (var f = e[k], n = 0; f && n < 4; f = f.return, n++) roots.push(f.memoizedProps);
+          else if (k === '__vue__') roots.push(e[k]['\x24props'], e[k]['\x24data']);
+          else if (k === '__vueParentComponent') roots.push(e[k].props, e[k].setupState);
+          else if (/^jQuery\d+$/.test(k)) roots.push(e[k]);
+        });
+        var d = roots.length ? dig(roots) : {}, ids = Object.keys(d);
+        if (ids.length === 1) return {id: ids[0], title: d[ids[0]]};
+        if (ids.length > 1) return null;
+      } catch (x) {}
+    }
+    return null;
+  }
   // Which of [items] ({id, title, cover, secs, urls}) is on screen: told by the list its player uses, and by what
   // the page has written around the video (its id in some attribute, its picture, its title).
   function which(items) {
-    var v = mainVideo(), said = [], text = '', box = v, best = '', top = 0, twice = false;
+    var v = mainVideo(), said = [], idSaid = [], text = '', box = v, best = '', top = 0, twice = false, by = '', shown = [];
     if (!v) return {status: 200, page: location.href, item: '', cur: ''};
     // Remembered for when the page goes on to the next one.
     state();
     function big(e) { return e === document.body || e === document.documentElement || e.scrollHeight > innerHeight * 1.4 || e.getBoundingClientRect().height > innerHeight * 1.4; }
     function hear(e) {
-      Array.from(e.attributes).forEach(function(a) { if (a.name !== 'class' && a.value && a.value.length < 3000) said.push(a.value); });
+      Array.from(e.attributes).forEach(function(a) { 
+        if (a.name === 'class' || !a.value || a.value.length > 3000) return;
+        said.push(a.value);
+        if (/(^|[-_])(id|no|seq|item|items|key)$/i.test(a.name)) idSaid.push(a.value);
+      });
     }
     while (box.parentElement && !big(box.parentElement) && box.parentElement.querySelectorAll('video').length < 2) box = box.parentElement;
     [box].concat(Array.from(box.querySelectorAll('*')).slice(0, 500)).forEach(hear);
@@ -414,25 +488,32 @@ object PageStreams {
     });
     function bare(u) { return String(u || '').split(/[?#]/)[0]; }
     var l = listsOf(v), itself = /^http/i.test(v.currentSrc || v.src || '') ? v.currentSrc || v.src : '';
+    var texts = writtenOn(v), all = norm(texts.map(function(x) { return x.t; }).join(' ')), cut = texts.filter(function(x) { return /(…|\.\.\.)\s*(더\s*보기)?\s*$/.test(x.t); }).map(function(x) { return norm(x.t.replace(/(…|\.\.\.).*$/, '')); }).filter(function(t) { return t.length > 5; });
+    var entry = entryOf([v].concat(document.elementsFromPoint(x, y) || []).concat((function(p, l) { while (p && l.length < 6) { l.push(p); p = p.parentElement; } return l; })(v.parentElement, [])));
     var used = (itself ? [itself] : l.sure ? [l.l.asked, l.kid.asked] : []).map(function(u) { return whole(u); }), bares = used.map(bare), strong = false;
     var d = isFinite(v.duration) ? v.duration : 0;
     items.forEach(function(i) {
-      var s = 0, id = String(i.id), cover = bare(i.cover).replace(/^https?:\/\/[^\/]+/, ''), mine;
+      var s = 0, id = String(i.id), cover = bare(i.cover).replace(/^https?:\/\/[^\/]+/, ''), mine, name = norm(i.title), read;
       // Without the token only where the rest of the address is one video's alone.
       if (i.urls.some(function(u) { return used.indexOf(whole(u)) >= 0; }) || (i.keyed || []).some(function(u) { return bares.indexOf(bare(whole(u))) >= 0; })) s += 20;
       mine = s > 0;
-      if (said.indexOf(id) >= 0) s += 4;
+      if (entry && entry.id === id) { s += 30; mine = true; }
+      // Its name can be read on the video.
+      read = name.length > 3 && (all.indexOf(name) >= 0 || cut.some(function(t) { return name.indexOf(t) === 0; }));
+      if (read) { shown.push(id); s += 10 + Math.min(name.length, 80) / 100; }
+      // (A short number is easily something else's: a width, a place in a row.)
+      if ((id.length > 2 ? said : idSaid).indexOf(id) >= 0) s += 4;
       else if (id.length > 2) {
         var at = new RegExp('(^|[^A-Za-z0-9])' + id.replace(/[^\w]/g, '\\$&') + '([^A-Za-z0-9]|$)');
         if (said.some(function(t) { return at.test(t); })) s += 3;
       }
       if (cover.length > 8 && said.some(function(t) { return t.indexOf(cover) >= 0; })) s += 4;
-      if (i.title && i.title.length > 2 && text.indexOf(i.title) >= 0) s += 3;
       if (d && i.secs && Math.abs(d - i.secs) <= 1) s += 1;
-      if (s > top) { top = s; best = id; twice = false; strong = mine; } else if (s === top) twice = true;
+      if (s > top) { top = s; best = id; twice = false; strong = mine; by = read ? 'title' : ''; } else if (s === top) twice = true;
     });
     return {
-      status: 200, page: location.href, item: top >= 3 && !twice ? best : '', sure: strong && !twice ? 1 : 0, cur: srcOf(v), secs: d, head: names(box).head,
+      status: 200, page: location.href, item: top >= 3 && !twice ? best : entry ? entry.id : '', sure: (strong && !twice) || (entry && (twice || top < 3)) ? 1 : 0,
+      read: by === 'title' && !twice ? 1 : 0, shown: shown.slice(0, 20), title: entry && entry.title || nameAmong(texts, v), entry: entry, cur: srcOf(v), secs: d, head: names(box).head,
       // The place on the page with what is written there: still the same when a player only starts over.
       away: away(), slot: slot.length && d ? slot.join() + '|' + Math.round(d * 10) + '|' + text.replace(/[\d\s:.,]+/g, '').slice(0, 300) : '',
       list: itself ? (/\.m3u8/i.test(itself) ? itself : '') : l.sure && /^http/i.test(l.l.asked) ? l.l.asked : '', maybe: itself ? [] : l.all.filter(function(u) { return /^http/i.test(u); }).slice(0, 4)
@@ -508,7 +589,7 @@ object PageStreams {
     }
     if (!/\.m3u8/i.test(text)) {
       // Data about the page's own video without its address can still have its name.
-      if (window === top && text.length < 1000000 && /^\uFEFF?\s*[\[{]/.test(text) && /name|title|subject/i.test(text) && ids().some(function(i) { return text.indexOf(i) >= 0; })) tell({from: from || '', data: text});
+      if (window === top && text.length < 2000000 && /^\uFEFF?\s*[\[{]/.test(text) && /name|title|subject/i.test(text) && (/"(items?|video|short)_?id"/i.test(text) || ids().some(function(i) { return text.indexOf(i) >= 0; }))) tell({from: from || '', data: text});
       return;
     }
     if (/^\uFEFF?\s*[\[{]/.test(text)) return tell({from: from || '', data: text});

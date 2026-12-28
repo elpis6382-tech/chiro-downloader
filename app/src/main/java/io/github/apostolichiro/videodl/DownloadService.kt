@@ -618,24 +618,37 @@ class DownloadService : Service() {
                 tabTried = true
                 done = keep(take(tab, visit = false), sure = true)
             }
-            // (Which page shows a video that is only known by its stream can't be told: the feed would open another one.)
-            if (!done && page?.startsWith("http") == true && !Feed.isUnnumbered(video)) {
+            // Which page shows a short without a number can't be told: the feed would open another one. But the site's list
+            // may have its name by now.
+            var shows = page.takeIf { !Feed.isUnnumbered(video) }
+            if (!done && page != null && Feed.isNamed(video)) for (n in 1..3) {
+                val api = PageData.shortsApi(page, n) ?: break
+                val list = Direct.data(MediaRequests.source(api, page, job.userAgent))?.let { Feed.items(it, page) } ?: break
+                val i = list.firstOrNull { it.title != null && Feed.named(page, it.title) == video } ?: continue
+                notes += "제목으로 번호를 찾음: ${i.id}"
+                shows = Feed.pageOf(page, i.id)
+                urls = i.urls.filter { Sniff.kind(it) == 2 }.map(Sniff::clean)
+                guess = false
+                break
+            }
+            val open = shows
+            if (!done && open?.startsWith("http") == true) {
                 step = "PLAYER"
                 Store.update(id) { it.copy(step = step, progress = null, speed = null, etaSec = null, doneBytes = null, totalBytes = null) }
                 notifyProgress(force = true)
-                fun open(): BrowserLine.Look {
+                fun start(): BrowserLine.Look {
                     visit?.close()
-                    val v = BrowserLine.Visit(applicationContext, page).also { visit = it }
+                    val v = BrowserLine.Visit(applicationContext, open).also { visit = it }
                     return v.start(stopped).also { l ->
                         notes += "[화면 뒤 페이지] 재생 방식: " + (l.kind?.label ?: "모름")
                         notes += l.lines
-                        name(l.title(page, v.apiName))
+                        name(l.title(open, v.apiName))
                         learn(l.top)
                         learn(l.height)
                     }
                 }
                 try {
-                    val l = open()
+                    val l = start()
                     // This visit has its own addresses. The page can fetch them side by side, which pays off for a long
                     // video, and the best quality can be asked for whatever the player shows.
                     fun list(l: BrowserLine.Look): Boolean {
@@ -650,10 +663,10 @@ class DownloadService : Service() {
                     if (script && l.length <= SHORT_S) {
                         done = keep(take(l, visit = true), sure = l.isBest || l.list == null)
                         // Addresses that work only once are used up by now: a new visit gets new ones.
-                        if (!done) list(if (best == null) l else open())
+                        if (!done) list(if (best == null) l else start())
                     } else {
                         done = list(l)
-                        if (!done) keep(take(if (script) open() else l, visit = true), sure = true)
+                        if (!done) keep(take(if (script) start() else l, visit = true), sure = true)
                     }
                     if (best == null && l.kind == BrowserLine.Kind.ITSELF) {
                         first = java.io.IOException(Errors.PLAIN + "이 영상은 브라우저가 직접 재생하고 영상 서버가 다른 요청을 모두 막아서 받을 수 없어요.")

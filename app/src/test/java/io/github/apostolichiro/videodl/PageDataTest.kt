@@ -3,6 +3,7 @@ package io.github.apostolichiro.videodl
 import io.github.apostolichiro.videodl.engine.Direct
 import io.github.apostolichiro.videodl.engine.Errors
 import io.github.apostolichiro.videodl.engine.LineMessage
+import io.github.apostolichiro.videodl.engine.Feed
 import io.github.apostolichiro.videodl.engine.PageData
 import io.github.apostolichiro.videodl.engine.PageStreams
 import io.github.apostolichiro.videodl.engine.Sniff
@@ -150,5 +151,15 @@ class PageDataTest {
         assertEquals(null, PageData.titleById("""{"comments":[{"id":1378,"name":"댓글 쓴 사람"}]}""", page))
         assertEquals(null, PageData.titleById("""{"rows":[{"items_id":1377,"items_name":"앞 영상"}]}""", page))
         assertEquals(null, PageData.titleById(data, "https://site.tv/premium/"))
+    }
+
+    @Test
+    fun anIdInTheAddressIsAnItemsIdInTheData() {
+        val page = "https://shorts.site.tv/?id=38"
+        val data = """{"data":[{"id":9001,"items_id":38,"items_name":"골목길 고양이","author":{"id":5,"name":"작성자"},"video":{"play_addr":{"url_list":["https://cdn.tv/v/1/play"]}}},{"id":9002,"items_id":39,"items_name":"옥상 정원"}],"comments":[{"id":1,"video_id":38,"name":"댓글 쓴 사람"}]}"""
+        assertEquals("골목길 고양이", PageData.titleById(data, page))
+        assertEquals(listOf("38" to "골목길 고양이", "39" to "옥상 정원"), Feed.items(data, page).map { it.id to it.title })
+        assertEquals(null, PageData.titleById("""{"comments":[{"video_id":38,"name":"댓글 쓴 사람"}]}""", page))
+        assertEquals("https://shorts.site.tv/__api/?_Action=short&_Method=collection&page=2&limit=10&id=38&ids=38&media_sdk=1&ads=1", PageData.shortsApi(page, 2))
     }
 }

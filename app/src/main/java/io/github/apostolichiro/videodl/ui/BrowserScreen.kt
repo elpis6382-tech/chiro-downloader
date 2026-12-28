@@ -359,6 +359,7 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
 private suspend fun requestFor(tab: WebTab): SheetRequest {
     // In a feed: which of its videos is on screen now, not which one the address is about.
     tab.settleShort()
+    tab.askNow()
     tab.lookUpNow()
     val s = tab.short.value
     val ua = tab.view?.settings?.userAgentString
@@ -368,7 +369,7 @@ private suspend fun requestFor(tab: WebTab): SheetRequest {
         return SheetRequest(
             url = s.page, origin = Origin.BROWSER, name = known.name, referer = s.page, userAgent = ua,
             found = known.found.value, live = known.found, hints = known.hints,
-            pageImage = tab.pageImage.value, feed = true, video = s.video, trace = tab.trace(), ready = tab.canTake(s),
+            pageImage = tab.pageImage.value, feed = true, video = s.video, trace = tab.trace(), ready = tab.canTake(s), urlId = Feed.idIn(tab.url.value), doubt = tab.doubt,
             retry = { openSheet(requestFor(tab)) },
         )
     }

@@ -123,6 +123,10 @@ data class SheetRequest(
     val trace: String? = null,
     /** The video can be downloaded, also without an address for it. */
     val ready: Boolean = false,
+    /** The number in the page's address: that of [video], or of another short when the site leaves it as it was. */
+    val urlId: String? = null,
+    /** Something to know before downloading it. */
+    val doubt: String? = null,
     /** Looks for the video once more, and opens the sheet anew. */
     val retry: (suspend () -> Unit)? = null,
 )

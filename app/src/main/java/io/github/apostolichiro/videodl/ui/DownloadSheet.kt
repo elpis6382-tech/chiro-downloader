@@ -74,6 +74,7 @@ import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.delay
+import io.github.apostolichiro.videodl.BuildConfig
 import io.github.apostolichiro.videodl.Texts
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -204,8 +205,10 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
             }
 
             if (checked != null) Text(
-                "확인용: ${Feed.numberOf(video)?.let { "${it}번" } ?: "번호 모름"} · 기준 $video · 찾은 주소 ${found.size}개 · ${if (req.ready || found.isNotEmpty()) "버튼 켜짐" else "버튼 꺼짐 (번호도 재생 중인 영상도 없음)"} · $checked",
-                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 4, overflow = TextOverflow.Ellipsis,
+                "확인용 ${BuildConfig.VERSION_NAME}: url_id=${req.urlId ?: "없음"} · items_id=" + Feed.numberOf(video).let { n ->
+                    if (n == null) "찾는 중 (${if (req.urlId != null) "화면 제목이 ${req.urlId}번과 다름" else "주소에 번호 없음"})" else if (req.urlId != null && n != req.urlId) "$n (화면의 쇼츠, 주소는 안 바뀜)" else n
+                } + " · 기준 ${video?.take(60)} · 찾은 주소 ${found.size}개 · ${if (req.ready || found.isNotEmpty()) "버튼 켜짐" else "버튼 꺼짐 (번호도 제목도 없음)"} · $checked",
+                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 5, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 10.dp, start = 4.dp).clickable { app.copy("${req.trace}\n중복 검사: $checked\n제목: ${name ?: "없음"}") },
             )
 
@@ -292,7 +295,7 @@ private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, n
     // (A feed's address says nothing about the video; its name comes with the site's data.)
     var waited by remember(req) { mutableStateOf(false) }
     LaunchedEffect(req) {
-        delay(6_000)
+        delay(4_000)
         waited = true
     }
     val title = photos?.title ?: p?.title?.takeIf { !ordinary } ?: name ?: (if (req.feed && !waited) "제목 찾는 중…" else Texts.short(req.video)) ?: Links.host(req.url)
@@ -311,9 +314,9 @@ private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, n
             } else if (req.feed) {
                 val ok = req.ready || found.isNotEmpty()
                 Text(
-                    if (ok) "지금 화면에 있는 쇼츠를 받아요"
+                    if (ok) req.doubt ?: "지금 화면에 있는 쇼츠를 받아요"
                     else "지금 화면의 쇼츠를 알아내지 못했어요. 이 창을 닫고 영상을 한 번 재생한 뒤 다시 누르거나 [다시 찾기]를 눌러 주세요.",
-                    style = MaterialTheme.typography.bodySmall, color = if (ok) colors.tertiary else colors.error, modifier = Modifier.padding(top = 3.dp),
+                    style = MaterialTheme.typography.bodySmall, color = if (ok && req.doubt == null) colors.tertiary else colors.error, modifier = Modifier.padding(top = 3.dp),
                 )
             } else if (ordinary && !streamNow && info !is InfoState.Ready) {
                 Text(
