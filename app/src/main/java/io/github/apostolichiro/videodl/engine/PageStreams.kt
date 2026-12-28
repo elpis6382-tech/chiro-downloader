@@ -100,7 +100,8 @@ object PageStreams {
      *  - {record, rec, done, seek}: what the script handed over since the first [done] parts of each track, after
      *    moving the video to [seek];
      *    In a tab someone may be watching: [push] (1, 2, ...) makes its player get what is still missing without moving
-     *    the video ([lead]); from 9 on the video itself is moved for a moment;
+     *    the video ([pullOn]); from 9 on the video itself is moved for a moment;
+     *  - {ahead: source, ms}: starts with that already, for someone who is about to download it (without [ms]: stops);
      *  - {html}: what the page's address answers as the page's name when it is loaded anew;
      *  - {blob, at}: a piece of the file that a video has as its source inside the page.
      * Stays out of login and "are you human" frames.
@@ -242,9 +243,10 @@ object PageStreams {
     };
     // Players throw away what lies behind them. With a [lead] that would be what is being watched.
     SourceBuffer.prototype.remove = function(from, to) {
-      var t = tracks.get(this), b = this, at;
-      if (lead && t && !b.updating && recordFor(lead.v) === t.r && from < (at = clock.get.call(lead.v)) + 5 && to > at - 1) {
-        if (at - 1 > from + 0.1) return remove.call(b, from, at - 1);
+      var t = tracks.get(this), b = this, at, l = lead || (guard && Date.now() < guard.until ? guard : null);
+      if (l && t && !b.updating && recordFor(l.v) === t.r && from < (at = l.was ? l.was.at : clock.get.call(l.v)) + 5 && to > at - 12) {
+        // (Pictures go with the whole group they are in, which can be some seconds long.)
+        if (at - 12 > from + 0.1) return remove.call(b, from, at - 12);
         setTimeout(function() { ['updatestart', 'update', 'updateend'].forEach(function(n) { b.dispatchEvent(new Event(n)); }); }, 0);
         return;
       }
@@ -263,12 +265,14 @@ object PageStreams {
   }
   // Players get half a minute or so ahead of the video and then wait. For its script the video [lead.v] is [lead.by]
   // seconds further than it is, so it goes on to the end; what is seen and heard doesn't change.
-  var clock = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime'), lead = null;
+  var clock = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime'), lead = null, guard = null;
   function leadOff() {
     var l = lead;
     lead = null;
     if (!l) return;
     clearTimeout(l.timer);
+    // What the player wanted to throw away until now it may still do in a moment.
+    guard = {v: l.v, until: Date.now() + 5000};
     try { delete l.v.currentTime; } catch (e) {}
     if (l.was) try { clock.set.call(l.v, l.was.at); l.v.muted = l.was.muted; } catch (e) {}
   }
@@ -292,8 +296,30 @@ object PageStreams {
       l.by = 0;
       return clock.set.call(v, Math.max(0, Math.min(end - 0.1, long - 0.3)));
     }
-    by = step === 1 ? long - end + 3 : step === 2 ? Math.max(long - end + 3, (end - at) * 0.6) : 1e9;
+    // How much the player is to see ahead of it: as much as makes it go on, since with little left it takes a lower quality.
+    by = step === 1 ? Math.min(long - end + 3, end - at - 15) : step === 2 ? end - at - 6 : 1e9;
     l.by = Math.max(0, Math.min(Math.max(by, l.by), Math.min(end - 0.7, long - 1.5) - at));
+  }
+  // Lets the player of [v] get all of the video for the next [ms], a step further whenever it only waits.
+  var pull = null, loading = 0;
+  function pullOff() { if (pull) { clearInterval(pull.timer); pull = null; leadOff(); } }
+  function pullOn(v, ms) {
+    var p = pull, until = Date.now() + ms;
+    if (p && p.v === v) { p.until = Math.max(p.until, until); return p; }
+    pullOff();
+    p = pull = {v: v, until: until, step: 1, end: 0, since: Date.now()};
+    function go() {
+      try {
+        var end = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0, now = Date.now();
+        if (now > p.until || !v.isConnected || (v.duration && end >= v.duration - 0.1)) return pull === p && pullOff();
+        if (end !== p.end || loading > 0) { p.end = end; p.since = now; }
+        if (now - p.since > 400 && p.step < 3) { p.step++; p.since = now; }
+        leadOn(v, p.step);
+      } catch (e) {}
+    }
+    p.timer = setInterval(go, 200);
+    go();
+    return p;
   }
   // How much of its video a record has (0 to 1).
   function share(r) {
@@ -547,7 +573,8 @@ object PageStreams {
     s.there = v ? 1 : 0;
     s.ended = ms && ms.readyState === 'ended' ? 1 : 0;
     s.more = 0;
-    if (!alone && v && q.push) try { leadOn(v, q.push); } catch (e) {}
+    s.busy = listed.size ? loading : -1;
+    if (!alone && v && q.push) try { if (q.push >= 9) { pullOff(); leadOn(v, 9); } else s.step = pullOn(v, 3000).step; } catch (e) {}
     r.took = q.done || [];
     r.tracks.forEach(function(t, i) {
       var from = q.done && q.done[i] || 0;
@@ -638,6 +665,11 @@ object PageStreams {
     if (q.play || q.state) return reply(q, state(q.src), null);
     if (q.which) return reply(q, which(q.which), null);
     if (q.record) return record(q);
+    if (q.ahead) {
+      var w = videos().filter(function(v) { return srcOf(v) === q.ahead; })[0];
+      if (!q.ms) pullOff(); else if (w && w.duration <= 180 && recordFor(w)) pullOn(w, q.ms);
+      return reply(q, {status: 200}, null);
+    }
     if (q.html) return get.call(window, location.href, {credentials: 'same-origin'}).then(function(r) { return r.ok ? r.text() : ''; }).then(function(t) {
       var d = new DOMParser().parseFromString(t, 'text/html');
       reply(q, {status: 200, page: location.href, names: {og: meta('og:title', d) || meta('twitter:title', d), doc: d.title, site: meta('og:site_name', d)}}, null);
@@ -674,13 +706,16 @@ object PageStreams {
     }).join('\n');
   }
   if (get) window.fetch = function(what) {
-    var answer = get.apply(this, arguments), asked = what && what.url || String(what);
+    var answer = get.apply(this, arguments), asked = what && what.url || String(what), piece = listed.has(whole(asked));
+    if (piece) loading++;
+    function over() { if (piece) { piece = false; loading--; } }
+    if (piece) answer.then(null, over);
     answer.then(function(r) {
       try {
         var type = r.headers.get('content-type') || '', long = +r.headers.get('content-length') || 0;
         if (/event-stream|ndjson/i.test(type)) return;
-        if (r.status === 200 && listed.has(whole(asked))) r.clone().arrayBuffer().then(function(b) { bytes(b, r.url, asked); }, function() {});
-        else if (long > 5000000) return;
+        if (r.status === 200 && listed.has(whole(asked))) r.clone().arrayBuffer().then(function(b) { over(); bytes(b, r.url, asked); }, over);
+        else if (over(), long > 5000000) return;
         else if (/json|text|javascript|mpegurl/i.test(type) || /\.m3u8/i.test(asked)) r.clone().text().then(function(t) { look(t, r.url, asked); }, function() {});
         else if (/\/hls\//i.test(asked)) r.clone().arrayBuffer().then(function(b) { bytes(b, r.url, asked); }, function() {});
       } catch (e) {}
@@ -723,6 +758,10 @@ object PageStreams {
   var send = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.send = function() {
     try {
+      if (listed.has(whole(addresses.get(this)))) {
+        loading++;
+        this.addEventListener('loadend', function() { loading--; }, {once: true});
+      }
       this.addEventListener('load', function() {
         try {
           var t = this.responseType, real = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText').get;

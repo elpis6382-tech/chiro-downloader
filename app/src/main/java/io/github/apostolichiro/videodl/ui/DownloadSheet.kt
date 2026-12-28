@@ -30,6 +30,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -158,7 +160,19 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
         }
     }
 
+    // The rest of the video is loaded while this is read, unless it's there already.
+    val going = remember(req) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val there by rememberUpdatedState(dup != null)
+    LaunchedEffect(req) {
+        delay(200)
+        if (!there) req.ahead?.invoke(true)
+    }
+    DisposableEffect(req) {
+        onDispose { if (!going.get()) req.ahead?.invoke(false) }
+    }
+
     fun start(n: NewJob) {
+        going.set(true)
         close { app.download(n) }
     }
 

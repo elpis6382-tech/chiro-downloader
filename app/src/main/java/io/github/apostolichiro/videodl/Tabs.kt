@@ -339,6 +339,15 @@ class WebTab internal constructor(val id: Long, private val owner: Tabs, startUr
     /** Whether [s] can be downloaded: by its number, or from what plays. An address isn't needed for that. */
     fun canTake(s: ShortTracker.Short) = s.id != null || (Feed.isNamed(s.video) && s.cur.isNotEmpty())
 
+    /**
+     * Someone is about to download what is on screen: its player gets the rest of it meanwhile, so that it is there
+     * when they press the button. [on] false: they changed their mind.
+     */
+    fun loadAhead(cur: String, on: Boolean) {
+        val v = view ?: return
+        if (cur.isNotEmpty()) owner.scope.launch(Dispatchers.IO) { BrowserLine.ahead(v, cur, if (on) 20_000 else 0) }
+    }
+
     /** What to tell someone who is about to download, when the screen and the address don't seem to agree. */
     val doubt: String? get() = tracker.why.takeIf { it.isNotEmpty() && short.value?.id != null }?.let {
         "화면이 다른 쇼츠로 넘어간 것 같은데 제목을 확인하지 못했어요. 주소에 있는 ${short.value?.id}번으로 받아요."

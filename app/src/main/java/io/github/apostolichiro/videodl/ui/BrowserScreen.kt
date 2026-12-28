@@ -370,6 +370,7 @@ private suspend fun requestFor(tab: WebTab): SheetRequest {
             url = s.page, origin = Origin.BROWSER, name = known.name, referer = s.page, userAgent = ua,
             found = known.found.value, live = known.found, hints = known.hints,
             pageImage = tab.pageImage.value, feed = true, video = s.video, trace = tab.trace(), ready = tab.canTake(s), urlId = Feed.idIn(tab.url.value), doubt = tab.doubt,
+            ahead = { on -> tab.loadAhead(s.cur, on) },
             retry = { openSheet(requestFor(tab)) },
         )
     }

@@ -125,6 +125,8 @@ data class SheetRequest(
     val ready: Boolean = false,
     /** The number in the page's address: that of [video], or of another short when the site leaves it as it was. */
     val urlId: String? = null,
+    /** Called with true when the sheet is shown, and with false when it's closed without a download. */
+    val ahead: ((Boolean) -> Unit)? = null,
     /** Something to know before downloading it. */
     val doubt: String? = null,
     /** Looks for the video once more, and opens the sheet anew. */
