@@ -74,6 +74,31 @@ object PageData {
         return null
     }
 
+    /**
+     * What [text] calls the video the address [page] is about: the name in the smallest entry with the address's
+     * number under the same name ("items_id"), or as its "id". Data about a video doesn't always have its streams.
+     */
+    fun titleById(text: String, page: String): String? {
+        val asked = query(page).filterKeys { idName.containsMatchIn(it) }.filterValues { it.length > 1 && it != "0" }
+        if (asked.isEmpty()) return null
+        val root = try {
+            JSONTokener(text.trimStart('\uFEFF')).nextValue()
+        } catch (_: Exception) {
+            return null
+        }
+        for ((name, id) in asked) entryWith(root, name, id)?.let { titleOf(it) }?.let { return it }
+        // An "id" alone can be anything's: there it takes a title, not just any name.
+        for (id in asked.values) entryWith(root, "id", id)?.takeIf { e -> e.keys().asSequence().any { titleNames[0].containsMatchIn(it) || it.equals("items_name", true) } }?.let { titleOf(it) }?.let { return it }
+        return null
+    }
+
+    private fun entryWith(v: Any?, name: String, id: String): JSONObject? = when (v) {
+        is JSONArray -> (0 until v.length()).firstNotNullOfOrNull { entryWith(v.opt(it), name, id) }
+        is JSONObject -> v.takeIf { o -> o.keys().asSequence().any { it.equals(name, true) && o.opt(it)?.toString() == id } && titleOf(o) != null }
+            ?: v.keys().asSequence().toList().firstNotNullOfOrNull { entryWith(v.opt(it), name, id) }
+        else -> null
+    }
+
     private const val MANY = 4
 
     /** Every stream address in [v]. */

@@ -3,7 +3,8 @@ package io.github.apostolichiro.videodl.engine
 /**
  * Follows which video of a feed is on screen, and what is known about each of them. Sites do this in different ways:
  * some change the address with every swipe (before or after the next video starts), some never do. The number in the
- * address counts at once when it changes. When nothing says which video it is, it is unknown: never the one before.
+ * address counts at once when it changes, and stays the video's until something else is certain. Everything known about
+ * a number is kept for when someone swipes back to it.
  */
 class ShortTracker {
     /**
@@ -13,13 +14,21 @@ class ShortTracker {
      */
     data class Short(val id: String?, val page: String, val video: String, val cur: String, val how: String)
 
-    /** What the page says is on screen: the source [cur] of the video; [dom]: its number by what is around it ([sure]: by its stream); [list]: the playlist its player uses, when there's no doubt about it; [slot]: where on the page it is, with its length and the words there. */
-    data class Seen(val cur: String, val dom: String? = null, val sure: Boolean = false, val list: String? = null, val slot: String? = null)
+    /** What the page says is on screen: the source [cur] of the video; [dom]: its number by what is around it ([sure]: by its stream); [list]: the playlist its player uses, when there's no doubt about it; [slot]: where on the page it is, with its length and the words there; [away]: places that are still on the page, but out of sight. */
+    data class Seen(val cur: String, val dom: String? = null, val sure: Boolean = false, val list: String? = null, val slot: String? = null, val away: List<String> = emptyList())
 
     @Volatile var address = ""
         private set
     @Volatile var now: Short? = null
         private set
+    /** What is on screen may already be the next one: asking again in a moment will tell. */
+    @Volatile var unsure = false
+        private set
+    /** Why the number isn't known, "" when it is. */
+    @Volatile var why = ""
+        private set
+    /** Videos were swiped away and the address stayed. */
+    private var still = false
     /** The video the page was opened with. */
     var first: String? = null
         private set
@@ -65,6 +74,9 @@ class ShortTracker {
     fun loaded(url: String) {
         sources.clear()
         fresh = true
+        unsure = false
+        still = false
+        why = ""
         lastSlot = null
         latest = ""
         likely.clear()
@@ -95,10 +107,13 @@ class ShortTracker {
         if (now != null && (id == null || id == before)) return false
         if (before != null) {
             follows = true
+            still = false
             // Some sites start the next video first and change the address after that.
             if (id != null && latest.isNotEmpty() && latest !in sources && latest !in stayed && taken(before)) likely[id] = latest
         }
         note("주소 $before→$id")
+        unsure = false
+        why = ""
         // At once: whatever still plays, this is the one the person went to.
         now = byAddress()
         return true
@@ -140,17 +155,25 @@ class ShortTracker {
     }
 
     /** What plays has no number: its playlist is what tells it from others, or else its source in the page. */
-    private fun unknown(seen: Seen) {
+    private fun unknown(seen: Seen, because: String) {
+        why = because
         val video = seen.list?.let(Feed::identity) ?: Feed.unknown(seen.cur)
         if (seen.list != null) own(video, seen.list)
         if (lastSlot?.first != seen.slot) lastSlot = null
         now = Short(null, address, video, seen.cur, "모름")
-        note("화면: 번호를 모르는 영상")
+        note("번호 모름: $because")
     }
 
     /** Whether [a] and [b] (see [Seen.slot]) are different slides of the page for sure. */
     private fun elsewhere(a: String?, b: String?): Boolean =
         a != null && b != null && a.substringBefore('|').split(',').toSet().intersect(b.substringBefore('|').split(',').toSet()).isEmpty()
+
+    /** The slide [place] is still there, but was moved out of sight. */
+    private fun away(place: String?, s: Seen): Boolean =
+        elsewhere(place, s.slot) && place!!.substringBefore('|').split(',').any { it in s.away }
+
+    /** Nothing but the source changed: the player started over. */
+    private fun samePlace(a: String?, b: String?): Boolean = a != null && b != null && !elsewhere(a, b) && !longer(a, b)
 
     private fun longer(a: String?, b: String?): Boolean {
         fun tenths(x: String?) = x?.split('|')?.getOrNull(1)?.toIntOrNull()
@@ -163,7 +186,7 @@ class ShortTracker {
         if (byList != null) return byList
         // One source can get another video.
         if (s.list != null && listOf[s.cur]?.let { Feed.sameStream(it, s.list) } == false) sources.remove(s.cur)
-        if (elsewhere(places[s.cur], s.slot)) sources.remove(s.cur)
+        if (away(places[s.cur], s)) sources.remove(s.cur)
         // A player that starts over: a new source, and everything else is as it was.
         return sources[s.cur] ?: lastSlot?.takeIf { s.slot != null && it.first == s.slot && (s.list == null || played[Feed.identity(address, it.second)]?.let { l -> Feed.differs(l, s.list) } != true) }?.second
     }
@@ -178,40 +201,50 @@ class ShortTracker {
         if (s.slot != null) places[s.cur] = s.slot
         if (places.size > 500) places.clear()
         while (listOf.size > 200) listOf.remove(listOf.keys.first())
-        if (follows && named != null) {
-            val says = s.dom?.takeIf { s.sure } ?: had ?: s.dom
-            val theirs = item(named)?.urls.orEmpty() + listOfNotNull(played[Feed.identity(address, named)])
-            // A new source while the address's video has one already: it started over, or the address follows in a moment.
-            val late = says == null && taken(named, s.cur)
-            // What plays is another video than the one the address is about: by the list its player uses, or by its place and length.
-            val place = places[named] ?: likely[named]?.let { places[it] }
-            val other = (s.list != null && theirs.isNotEmpty() && theirs.all { Feed.differs(it, s.list) }) ||
-                (late && (elsewhere(place, s.slot) || longer(place, s.slot)))
-            when {
-                says == named -> settle(named, s, "주소와 화면")
-                // Give it a moment: often the one before still plays, or the address follows the video.
-                waited < (if (says == null && !late) 2 else 5) -> {
-                    if (says == null && !other && !late) settle(named, null, "주소") else if (says == null) unknown(s) else settle(named, null, "주소")
-                    return true
-                }
-                says == null && other -> unknown(s)
-                says == null -> {
-                    if (late) stayed += s.cur
-                    settle(named, s.takeIf { !late }, "주소")
-                }
-                s.sure -> settle(says, s, "영상 주소")
-                else -> settle(named, null, "주소")
-            }
-            return false
+        val says = if (had != null && had == named) had else s.dom?.takeIf { s.sure } ?: had ?: s.dom
+        unsure = false
+        why = ""
+        if (named == null) {
+            if (says != null) settle(says, s, if (says == had) "아까 본 영상" else "화면") else unknown(s, "주소에 번호가 없고, 화면에서도 번호를 못 찾음")
+            fresh = false
+            return says == null && waited < 2
         }
-        val id = s.dom?.takeIf { s.sure } ?: had ?: s.dom ?: named?.takeIf { fresh }
+        val first = fresh && !follows
         fresh = false
-        if (id != null) {
-            settle(id, s, if (id == s.dom) "화면" else if (id == had) "아까 본 영상" else "주소")
-            return false
+        // A new source while the address's video has one already: it started over, or the address follows in a moment.
+        val late = says == null && taken(named, s.cur)
+        val place = places[named]
+        // Another video for sure: the slide of the address's one was swiped away, or (on sites whose address never
+        // changes) it is as long as another video.
+        val left = !first && (away(place, s) || (!follows && late && longer(place, s.slot)))
+        when {
+            says == named || first -> settle(named, s, if (says == named) "주소와 화면" else "주소")
+            // On sites that don't change the address, what is written around the video is all there is.
+            says != null && !follows -> settle(says, s, if (says == had) "아까 본 영상" else "화면")
+            still && left -> {
+                unknown(s, "주소는 ${named}번 그대로인데 화면은 다른 영상으로 넘어감")
+                return waited < 2
+            }
+            // Give it a moment: often the one before still plays, or the address follows the video. Until then it is the address's.
+            waited < (if (says == null && (!late || samePlace(place, s.slot)) && !left) 2 else if (left && !follows) 3 else 5) -> {
+                settle(named, null, "주소")
+                unsure = says != null || left || (late && !samePlace(place, s.slot))
+                return true
+            }
+            left && s.sure && says != null -> settle(says, s, "영상 주소")
+            left && says == null -> {
+                still = !follows
+                unknown(s, "주소는 ${named}번 그대로인데 화면은 다른 영상으로 넘어감")
+            }
+            says == null -> {
+                if (late) stayed += s.cur
+                // (The address stayed, and no other source was ever seen to be its video: then it is this one.)
+                settle(named, s.takeIf { !late || named !in sources.values || samePlace(place, s.slot) }, "주소")
+            }
+            // The site may call its videos something else in its data than in its addresses. The address counts.
+            else -> settle(named, s.takeIf { says !in sources.values && s.cur !in sources }, "주소")
         }
-        unknown(s)
-        return waited < 2
+        return false
     }
 
     /** What the site's data says about a video. */

@@ -56,6 +56,7 @@ class Recording(private val dir: File) {
         val height get() = best?.height ?: 0
         val qualities get() = groups.size
         val edge get() = best?.edge() ?: 0.0
+        internal val used get() = best?.inOrder()?.sumOf { it.size.toLong() } ?: 0L
         /** Where its last fragment ends, whatever is missing before it. */
         val last get() = best?.fragments?.maxOfOrNull { it.end } ?: 0.0
 
@@ -165,6 +166,9 @@ class Recording(private val dir: File) {
         }
         return seen
     }
+
+    /** How much of that ends up in the video. */
+    val used: Long get() = tracks.values.sumOf { it.used }
 
     /** Up to where every one of [count] tracks is complete. */
     fun edge(count: Int): Double = if (tracks.size < count || tracks.isEmpty()) 0.0 else tracks.values.minOf { it.edge }

@@ -63,9 +63,12 @@ class ShortTrackerTest {
         t.watch(Seen("blob:b"))
         // Swiped on, the address is still 78.
         assertTrue(t.seen(Seen("blob:c"), 0))
-        assertNull(t.now!!.id)
-        assertNotEquals(at(78), t.now!!.video)
+        // The number isn't given up meanwhile, but what plays isn't taken for its video.
+        assertEquals(at(78), t.now!!.video)
+        assertEquals("", t.now!!.cur)
+        assertTrue(t.unsure)
         t.moved(url(79))
+        assertFalse(t.unsure)
         assertEquals(at(79), t.now!!.video)
         t.watch(Seen("blob:c"))
         assertEquals(at(79), t.now!!.video)
@@ -114,91 +117,107 @@ class ShortTrackerTest {
     }
 
     @Test
-    fun anAddressThatFallsBehindIsNotBelieved() {
+    fun theNumberInTheAddressIsNeverGivenUp() {
+        // The real site: every start of a player is a new blob, the lists are blobs too, and nothing else says anything.
         val t = open()
-        listOf(77, 78, 79).forEach { t.learn(item(it)) }
-        t.watch(Seen("blob:a", list = list(77)))
-        t.moved(url(78))
-        t.watch(Seen("blob:b", list = list(78, 2)))
-        assertEquals("blob:b", t.now!!.cur)
-        // The site forgot to change the address: the stream says it is 79.
-        t.watch(Seen("blob:c", dom = "79", sure = true, list = list(79)))
-        assertEquals(at(79), t.now!!.video)
-        // One the site's data didn't have: not 78 for sure.
-        t.watch(Seen("blob:d", list = list(5)))
-        assertNull(t.now!!.id)
-        assertEquals(Feed.identity(list(5, 9)), t.now!!.video)
-        // Something in the page that only looks like a number doesn't beat the address.
-        t.watch(Seen("blob:b3", dom = "77", list = null))
-        assertEquals(at(78), t.now!!.video)
+        val seen = mutableListOf<String?>()
+        fun look(s: Seen) { var n = 0; do { val again = t.seen(s, n++); seen += t.now!!.id } while (again) }
+        look(Seen("blob:1", slot = "1|415|")); look(Seen("blob:2")); look(Seen("blob:3", slot = "1|415|")); look(Seen("blob:4", slot = "9|50|광고"))
+        assertEquals(setOf<String?>("77"), seen.filterIndexed { i, _ -> i < 3 }.toSet())
+        seen.clear()
+        t.moved(url(78)); seen += t.now!!.id
+        look(Seen("blob:5", slot = "2|300|")); look(Seen("blob:6", slot = "7|300|다시 그림")); look(Seen("blob:7", dom = "12", slot = "7|300|"))
+        assertEquals(setOf<String?>("78"), seen.toSet())
+        // Swiped back.
+        seen.clear()
+        t.moved(url(77)); seen += t.now!!.id
+        look(Seen("blob:8", slot = "1|415|"))
+        assertEquals(setOf<String?>("77"), seen.toSet())
+        assertEquals("blob:8", t.now!!.cur)
+        assertEquals("", t.why)
     }
 
     @Test
-    fun anotherPlaceOrLengthIsAnotherVideo() {
+    fun aSiteThatNumbersItsDataDifferently() {
+        // The address says 77, the data calls the same video 5512.
         val t = open()
-        t.watch(Seen("blob:a", slot = "1,9|200|"))
-        t.moved(url(78)); t.watch(Seen("blob:b", slot = "2,9|150|"))
-        assertEquals("blob:b", t.now!!.cur)
-        // The address stays behind once. A layer over all of them (9) says nothing, the length does.
-        t.watch(Seen("blob:c", slot = "3,9|300|"))
-        assertNull(t.now!!.id)
-        t.watch(Seen("blob:b2", slot = "2|151|글자"))
+        t.learn(Feed.Item("5512", "제목", listOf(list(77))))
+        t.watch(Seen("blob:a", dom = "5512", sure = true, list = list(77)))
+        assertEquals(at(77), t.now!!.video)
+        assertEquals("blob:a", t.now!!.cur)
+        t.watch(Seen("blob:a", dom = "5512", sure = true, list = list(77)))
+        assertEquals(at(77), t.now!!.video)
+        t.learn(Feed.Item("5513", "제목", listOf(list(78))))
+        t.moved(url(78))
+        t.watch(Seen("blob:b", dom = "5513", sure = true, list = list(78)))
         assertEquals(at(78), t.now!!.video)
-        t.watch(Seen("blob:d", slot = "4|150|"))
+        assertEquals("blob:b", t.now!!.cur)
+    }
+
+    @Test
+    fun anAddressThatFallsBehind() {
+        val t = open()
+        listOf(77, 78, 79).forEach { t.learn(item(it)) }
+        t.watch(Seen("blob:a", list = list(77), slot = "1|200|"))
+        t.moved(url(78))
+        t.watch(Seen("blob:b", list = list(78, 2), slot = "2|200|"))
+        assertEquals("blob:b", t.now!!.cur)
+        // The site forgot to change the address. The slide of 78 is out of sight, and the stream says it is 79.
+        t.watch(Seen("blob:c", dom = "79", sure = true, list = list(79), slot = "3|200|", away = listOf("1", "2")))
+        assertEquals(at(79), t.now!!.video)
+        // One the site's data didn't have: not 78 for sure, and it says why.
+        t.watch(Seen("blob:d", list = list(5), slot = "4|200|", away = listOf("1", "2", "3")))
         assertNull(t.now!!.id)
-        // One source for all, seen on another slide.
-        val u = open()
-        u.watch(Seen("blob:x", slot = "1|200|"))
-        u.watch(Seen("blob:x", slot = "2|200|"))
-        assertNull(u.now!!.id)
-        assertNotEquals(at(77), u.now!!.video)
+        assertEquals(Feed.identity(list(5, 9)), t.now!!.video)
+        assertTrue("78번" in t.why)
+        // Back at 78, whose slide is in sight again.
+        t.watch(Seen("blob:b", slot = "2|200|", away = listOf("1", "3", "4")))
+        assertEquals(at(78), t.now!!.video)
     }
 
     @Test
     fun anAddressThatNeverChanges() {
         val t = open()
-        t.watch(Seen("blob:a", list = list(77)))
+        t.watch(Seen("blob:a", list = list(77), slot = "1|200|"))
         assertEquals(at(77), t.now!!.video)
-        // Nothing says which one it is: unknown, never the first.
-        t.watch(Seen("blob:b"))
+        // Nothing says which one it is, but the first was swiped away: unknown, not the first.
+        t.watch(Seen("blob:b", slot = "2|200|", away = listOf("1")))
         assertNull(t.now!!.id)
         assertEquals(Feed.unknown("blob:b"), t.now!!.video)
         // Its list tells it from others.
-        t.watch(Seen("blob:c", list = list(9)))
+        t.watch(Seen("blob:c", list = list(9), slot = "3|200|", away = listOf("1", "2")))
         assertEquals(Feed.identity(list(9, 2)), t.now!!.video)
+        // One place for all of them: the length says it.
+        t.watch(Seen("blob:e", slot = "1|330|"))
+        assertNull(t.now!!.id)
         // What the page has written around the video says it, and it is remembered.
-        t.watch(Seen("blob:d", dom = "80"))
+        t.watch(Seen("blob:d", dom = "80", slot = "4|200|", away = listOf("1")))
         assertEquals(at(80), t.now!!.video)
         assertTrue(t.now!!.page.contains("id=80"))
-        t.watch(Seen("blob:d"))
+        t.watch(Seen("blob:d", slot = "4|200|", away = listOf("1")))
         assertEquals(at(80), t.now!!.video)
         // The first one again, with a new source: its list says so.
-        t.watch(Seen("blob:a2", list = list(77, 2)))
+        t.watch(Seen("blob:a2", list = list(77, 2), slot = "1|200|"))
         assertEquals(at(77), t.now!!.video)
-        // One source for all of them: the list counts, not the source.
-        t.watch(Seen("blob:a2", list = list(6)))
-        assertNull(t.now!!.id)
+        // One source for all, seen on another slide.
+        val u = open()
+        u.watch(Seen("blob:x", slot = "1|200|"))
+        u.watch(Seen("blob:x", slot = "2|200|", away = listOf("1")))
+        assertNull(u.now!!.id)
     }
 
     @Test
     fun aFirstVideoThatStartsOverIsStillTheFirst() {
         val t = open()
         t.watch(Seen("blob:a", slot = "5|200|제목"))
-        t.watch(Seen("blob:a2", slot = "5|200|제목"))
-        assertEquals(at(77), t.now!!.video)
-        assertEquals("blob:a2", t.now!!.cur)
-        // Another place, another length or other words: another video.
-        for (other in listOf("6|200|제목", "5|150|제목", "5|200|다른")) {
-            t.watch(Seen("blob:$other", slot = other))
-            assertNull(other, t.now!!.id)
-            t.watch(Seen("blob:a2", slot = "5|200|제목"))
-            assertEquals(at(77), t.now!!.video)
+        // New words, a page that is drawn anew: the first wasn't swiped away.
+        for ((n, other) in listOf("5|200|제목", "5|200|다른", "6|201|제목").withIndex()) {
+            t.watch(Seen("blob:a$n", slot = other))
+            assertEquals(other, at(77), t.now!!.video)
         }
-        // The same place, but a list that is another video's.
-        t.watch(Seen("blob:a2", list = list(77), slot = "5|200|제목"))
-        t.watch(Seen("blob:b", list = list(8), slot = "5|200|제목"))
-        assertNull(t.now!!.id)
-        // The address went on: the place doesn't count against it.
+        // Its data can only be taken when the place is the same too.
+        t.watch(Seen("blob:z", slot = "5|200|제목"))
+        assertEquals("blob:z", t.now!!.cur)
         t.moved(url(78))
         t.watch(Seen("blob:c", slot = "5|200|제목"))
         assertEquals(at(78), t.now!!.video)

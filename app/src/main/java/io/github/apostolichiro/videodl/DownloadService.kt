@@ -192,7 +192,7 @@ class DownloadService : Service() {
             }
             var attempts = 0
             // (An address that was only a guess isn't given to yt-dlp: it could be another short.)
-            if (outcome.files.isEmpty() && !outcome.cancelled && !isCancelled(id) && !(job.guess && Feed.numberOf(job.video) != null)) {
+            if (outcome.files.isEmpty() && !outcome.cancelled && !isCancelled(id) && !(job.video != null && job.guess)) {
                 outcome = runDownload(job, req, work, fromFallback, fresh = !job.resume || job.origin == Origin.STREAM)
                 attempts = 1
             }
@@ -386,9 +386,13 @@ class DownloadService : Service() {
      * is known to have is only kept until a better one is there.
      */
     private fun runDirect(job: Job, given: List<String>, work: File): Engine.Outcome {
-        var urls = given
         val id = job.id
         val page = job.referer
+        // A short can be known by its number alone: then the page stands in for an address.
+        var urls = given.filterNot { it == page }
+        // (1.2.18 said of shorts that it didn't know their number, also when the page's address had it.)
+        val old = job.video != null && job.trace == null && Feed.isUnnumbered(job.video)
+        val video = if (old && page != null) Feed.idIn(page)?.let { Feed.identity(page, it) } ?: job.video else job.video
         val name = job.pageTitle ?: job.title ?: "video"
         val stopped = { isCancelled(id) }
         // What was asked and answered, for the record (which way worked, or why none did).
@@ -458,8 +462,11 @@ class DownloadService : Service() {
             }
         }
 
+        // How long the player of a tab can be made to load the rest: not for films, that would fill the phone's memory.
+        fun canPush(l: BrowserLine.Look) = video != null || l.length <= SHORT_S || l.have >= 0.6
+
         /** What the player of [l] gave the browser, or the file the page holds. */
-        fun take(l: BrowserLine.Look, visit: Boolean): File? {
+        fun take(l: BrowserLine.Look, visit: Boolean, firm: Boolean = false): File? {
             val where = if (visit) "화면 뒤 페이지" else "보던 탭"
             try {
                 if (l.locked) throw Recording.Protected()
@@ -474,7 +481,7 @@ class DownloadService : Service() {
                     BrowserLine.Kind.SCRIPT -> {
                         val started = SystemClock.elapsedRealtime()
                         if (!visit) notes += "[$where] 이미 있는 양: ${(l.have * 100).toInt().coerceIn(0, 100)}%"
-                        val r = BrowserLine.record(l, visit, dir, stopped, { notes += "[$where] $it" }) { had, all, bytes ->
+                        val r = BrowserLine.record(l, visit, !visit && canPush(l), firm, dir, stopped, { notes += "[$where] $it" }) { had, all, bytes ->
                             val secs = (SystemClock.elapsedRealtime() - started) / 1000.0
                             progress(bytes, null, if (all > 0) (had / all).toFloat().coerceIn(0f, 1f) else null, if (secs > 1) bytes / secs else null)
                         }
@@ -508,10 +515,17 @@ class DownloadService : Service() {
         return try {
             val began = SystemClock.elapsedRealtime()
             fun after() = "%.1f초".format((SystemClock.elapsedRealtime() - began) / 1000.0)
-            val tab = BrowserLine.look(page, job.video, stopped)
+            var tab = BrowserLine.look(page, video, stopped)
+            // Right after a swipe it can take the browser a second to be certain which player is this video's.
+            if (tab == null && video != null) for (i in 1..5) {
+                if (stopped() || !BrowserLine.isOpen(page)) break
+                Thread.sleep(300)
+                tab = BrowserLine.look(page, video, stopped) ?: continue
+                break
+            }
             job.trace?.let { notes += "쇼츠 구분: $it" }
-            val number = Feed.numberOf(job.video)
-            var guess = job.guess
+            val number = Feed.numberOf(video)
+            var guess = job.guess || old || urls.isEmpty()
             // What the site itself says about this number: its name, and its addresses when those weren't certain.
             if (number != null && page != null && (guess || Titles.clean(job.title) == null)) PageData.shortsApi(page)?.let { api ->
                 val said = Direct.data(MediaRequests.source(api, page, job.userAgent))?.let { PageData.streams(it, page, api) }
@@ -523,14 +537,26 @@ class DownloadService : Service() {
                     guess = false
                 }
             }
-            if (guess) notes += "어느 주소가 이 영상 것인지 확실하지 않음"
+            // Other pages say what they are called when they are loaded anew.
+            if (video == null && page?.startsWith("http") == true && Titles.clean(Store.get(id)?.title, Direct.hostOf(page)) == null) {
+                val html = Direct.data(MediaRequests.source(page, page, job.userAgent))
+                name(html?.let { Titles.pick(Titles.ofHtml(it), null, Direct.hostOf(page)) })
+            }
+            if (guess) notes += if (urls.isEmpty()) "이 영상의 주소는 못 찾음 (플레이어가 받은 데이터로 받음)" else "어느 주소가 이 영상 것인지 확실하지 않음"
             val kind = tab?.kind ?: MediaRequests.kindOn(page)
             notes += "재생 방식: " + (kind?.label ?: "모름 (이 페이지에서 영상이 재생되는 것을 보지 못함)") + if (tab == null) " / 보던 탭은 닫혔거나 다른 영상으로 넘어감" else ""
             tab?.lines?.let { notes += it }
             fun source(u: String, playerList: Boolean = false, onlyBrowser: Boolean = false) =
                 MediaRequests.source(u, page, job.userAgent, job.mediaReferer, applicationContext, playerList, onlyBrowser)
             // Pages with short videos hold the lists of the next ones too, and those are often just as long.
-            val feed = job.video != null
+            val feed = video != null
+            // A player that was given a list made in the page: the site's own addresses are not what it used.
+            if (tab?.list?.startsWith("blob:") == true) urls.filterNot(MediaRequests::wasPlayed).let { unused ->
+                if (unused.isNotEmpty()) {
+                    notes += "플레이어가 쓰지 않은 주소라 건너뜀: " + unused.joinToString { Direct.hostOf(it) + Direct.pathOf(it) }
+                    urls = urls - unused.toSet()
+                }
+            }
             fun certainList(l: BrowserLine.Look) = l.list?.takeIf { !feed || !l.doubt }
             learn(tab?.takeIf { !feed || !it.doubt }?.top)
             learn(tab?.height)
@@ -538,7 +564,7 @@ class DownloadService : Service() {
             // [others]: there may be better qualities than what is known, in lists that couldn't be read.
             var others = false
             var used = tab?.let(::certainList)
-            val tabBest = tab != null && (tab.isBest || (feed && !guess && tab.single && used?.let { u -> urls.any { Feed.sameStream(it, u) } } == true))
+            val tabBest = tab != null && (tab.isBest || (feed && !guess && tab.single && used?.let { u -> urls.any { Feed.sameStream(it, u) } } == true) || (feed && tab.plain))
             if (!feed && tab != null && !tab.isBest && tab.top == 0) for (m in tab.masters) {
                 val v = Direct.playlist(source(m, playerList = true))?.let { Streams.best(Streams.parse(it, m).variants) }
                 val long = v?.let { b -> Direct.playlist(source(b.url, playerList = true))?.let { Streams.parse(it, b.url).seconds } }
@@ -556,7 +582,7 @@ class DownloadService : Service() {
             }
             // Lists known to have the best quality first, the player's own before others.
             val order = (listOfNotNull(used) + urls).distinct().sortedByDescending { MediaRequests.bestOf(it) ?: 0 }
-            learn(MediaRequests.bestOf(order[0]))
+            learn(order.firstOrNull()?.let(MediaRequests::bestOf))
             val sources = order.map { source(it, playerList = it == used) }
             val inTab = tab != null && tab.kind == BrowserLine.Kind.SCRIPT
             // On sites known to refuse, what is there already comes first (when it is the best there is), and where only
@@ -569,14 +595,20 @@ class DownloadService : Service() {
             var asked = false
             // A tab someone left isn't going to get any more of it.
             fun worthIt() = tab!!.have >= 0.97 || tab.playing
-            if (inTab && tabBest && (tab!!.have >= 0.97 || (known && tab.playing))) {
+            // Nobody can say which page would show a short without a number: then the tab is the only place to get it from.
+            val firm = feed && number == null
+            // Shorts are taken from the tab first: the player gets the little that is missing by itself, and their servers
+            // often give every piece only once.
+            if (inTab && tabBest && (tab!!.have >= 0.97 || feed || (canPush(tab) && tab.playing && (known || tab.have >= 0.6)))) {
                 tabTried = true
-                done = keep(take(tab, visit = false), sure = true)
+                done = keep(take(tab, visit = false, firm = firm), sure = true)
             }
             fun askAll() {
                 asked = true
                 val f = ask(sources)
                 val from = sources.firstOrNull { it.worked }
+                // Nothing to be had from the addresses here, whoever asks: not tried first again.
+                if (from == null && inTab && site.isNotEmpty() && sources.any { it.refusedBy.isNotEmpty() }) Store.playerSites += site
                 if (from != null && site.isNotEmpty()) Store.playerSites -= site
                 // One quality without a list of others: there may still be one, when the page has such lists.
                 done = keep(f, sure = from?.best != null || !others || !inTab, said = from?.best?.height ?: 0) || done
@@ -587,7 +619,7 @@ class DownloadService : Service() {
                 done = keep(take(tab, visit = false), sure = true)
             }
             // (Which page shows a video that is only known by its stream can't be told: the feed would open another one.)
-            if (!done && page?.startsWith("http") == true && !Feed.isUnnumbered(job.video)) {
+            if (!done && page?.startsWith("http") == true && !Feed.isUnnumbered(video)) {
                 step = "PLAYER"
                 Store.update(id) { it.copy(step = step, progress = null, speed = null, etaSec = null, doneBytes = null, totalBytes = null) }
                 notifyProgress(force = true)
@@ -610,7 +642,7 @@ class DownloadService : Service() {
                         val from = listOfNotNull(
                             certainList(l)?.let { source(it, playerList = true, onlyBrowser = true) }
                                 ?: l.address?.takeIf { it !in urls }?.let { source(it) }
-                                ?: source(urls[0], onlyBrowser = true).takeIf { it.stream && best == null },
+                                ?: urls.firstOrNull()?.takeIf { !guess }?.let { source(it, onlyBrowser = true) }?.takeIf { it.stream && best == null },
                         )
                         return keep(ask(from), sure = true, said = from.firstOrNull()?.best?.height ?: 0)
                     }
@@ -629,6 +661,10 @@ class DownloadService : Service() {
                 } catch (e: BrowserLine.NotStarted) {
                     notes += e.lines
                     notes += "[화면 뒤 페이지] 실패: ${e.message}"
+                } catch (e: java.io.IOException) {
+                    // The tab may still have it.
+                    if (e is Recording.Protected || e.message == "is live" || !feed) throw e
+                    notes += "[화면 뒤 페이지] 실패: ${e.message}"
                 }
             }
             // (Another video would be worse than none, and what the tab played is the right one.)
@@ -636,8 +672,15 @@ class DownloadService : Service() {
                 tabTried = true
                 keep(take(tab!!, visit = false), sure = true)
             }
-            if (best == null && !asked && (!guess || number == null)) askAll()
-            if (best == null && !asked && first == null) first = java.io.IOException(Errors.PLAIN + "지금 화면의 쇼츠 주소를 찾지 못했어요. 영상이 재생되는 동안 다시 눌러 주세요.")
+            // Once more with all that can be done in the tab, if it still has the video.
+            if (best == null && feed && inTab && !firm) BrowserLine.look(page, video, stopped)?.takeIf { it.kind == BrowserLine.Kind.SCRIPT }?.let {
+                notes += "[보던 탭] 다시 시도"
+                keep(take(it, visit = false, firm = true), sure = true)
+            }
+            if (best == null && !asked && sources.isNotEmpty() && (!guess || number == null)) askAll()
+            if (best == null && !asked && first == null) first = java.io.IOException(
+                Errors.PLAIN + if (feed) "이 쇼츠의 영상 데이터를 받지 못했어요. 영상이 재생되는 동안 다시 눌러 주세요." else "이 페이지에서 영상 주소를 찾지 못했어요. 영상을 재생한 뒤 다시 눌러 주세요.",
+            )
             // Better the quality that was watched than nothing.
             if (best == null && !tabTried) keep(take(tab!!, visit = false), sure = true)
             val made = best
@@ -645,7 +688,7 @@ class DownloadService : Service() {
             if (made != null) {
                 notes += "걸린 시간: ${after()}"
                 if (sources.none { it.worked } && site.isNotEmpty()) Store.playerSites += site
-                if (refusing.isNotEmpty()) Store.browserHosts += refusing + Direct.hostOf(urls[0])
+                if (refusing.isNotEmpty()) Store.browserHosts += refusing + listOfNotNull(urls.firstOrNull()?.let(Direct::hostOf))
                 Engine.Outcome(listOf(made), null, false, notes.joinToString("\n"), true)
             } else {
                 val e = first ?: java.io.IOException("nothing to download")

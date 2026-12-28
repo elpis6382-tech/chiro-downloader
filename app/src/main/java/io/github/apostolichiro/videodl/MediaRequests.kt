@@ -52,6 +52,9 @@ object MediaRequests {
         synchronized(seen) { lists[Sniff.clean(url)] = Direct.Got(text.toByteArray(), from.ifEmpty { url }) }
     }
 
+    /** Whether the page's own player got the list at [url]. */
+    fun wasPlayed(url: String): Boolean = synchronized(seen) { Sniff.clean(url) in lists }
+
     private val tallest = object : LinkedHashMap<String, Int>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?) = size > 100
     }

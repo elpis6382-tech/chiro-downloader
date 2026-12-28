@@ -46,8 +46,8 @@ object PageStreams {
 
     /** meta(name) and names(): what a page says about itself. */
     const val NAMES = """
-  function meta(n) {
-    var e = document.querySelector('meta[property="' + n + '"],meta[name="' + n + '"]');
+  function meta(n, d) {
+    var e = (d || document).querySelector('meta[property="' + n + '"],meta[name="' + n + '"]');
     return e && e.content || '';
   }
   // What the page calls itself, and the first heading that can be seen (in [root]).
@@ -69,7 +69,7 @@ object PageStreams {
      * [HOOK] for a page opened out of sight only to get its video: more of what it plays is held, and the player is
      * only offered the best quality.
      */
-    val HOOK_ALONE by lazy { HOOK.replace("alone = false, HOLD = 60000000", "alone = true, HOLD = 400000000") }
+    val HOOK_ALONE by lazy { HOOK.replace("alone = false, HOLD = 100000000", "alone = true, HOLD = 400000000") }
 
     /** Looks through the page as it is now, and its frames where the browser allows it. */
     const val SCAN = "(function(){" + FIND + """
@@ -89,7 +89,7 @@ object PageStreams {
      * Runs in every page before its own scripts: reads along with the data the page fetches (the page gets its
      * answers untouched, nothing is asked for twice) and notices players that start. What a page's own player
      * received is kept for a while: the pieces of its playlists (the newest 40 MB), and what its script handed the
-     * browser to play (the newest 60 MB). The latter is the video itself, wherever and however the script got it.
+     * browser to play (up to 100 MB; what is on screen is dropped last). The latter is the video itself, wherever and however the script got it.
      *
      * The app can ask ({id, binary, ...}, answered as [LineMessage] says) for
      *  - {url, credentials, headers, policy}: a piece the player received already, or else the page fetches it;
@@ -99,6 +99,9 @@ object PageStreams {
      *  - {play, tap}: start the video without sound ([tap]: by pressing on it, where a player waits for that);
      *  - {record, rec, done, seek}: what the script handed over since the first [done] parts of each track, after
      *    moving the video to [seek];
+     *    In a tab someone may be watching: [push] (1, 2, ...) makes its player get what is still missing without moving
+     *    the video ([lead]); from 9 on the video itself is moved for a moment;
+     *  - {html}: what the page's address answers as the page's name when it is loaded anew;
      *  - {blob, at}: a piece of the file that a video has as its source inside the page.
      * Stays out of login and "are you human" frames.
      */
@@ -112,13 +115,14 @@ object PageStreams {
     try { out.postMessage(JSON.stringify(what)); } catch (e) {}
   }
   function whole(u, base) { try { return new URL(u, base || document.baseURI).href; } catch (e) { return ''; } }
-  var alone = false, HOLD = 60000000, KEEP = 40000000;
+  var alone = false, HOLD = 100000000, KEEP = 40000000;
   // What the player received: the playlists by the address asked for (how long they are, or the lists in them), the
   // addresses of the pieces they list (true for the small ones that are needed until the end), and the pieces.
   var lists = new Map(), listed = new Map(), kept = new Map(), size = 0;
+  function nameOf(u) { return u.split(/[?#]/)[0].split('/').slice(-2).join('/').replace(/\.\w+$/, ''); }
   function noteList(text, from, asked) {
     var base = /^http/i.test(from) ? from : /^http/i.test(asked) ? asked : document.baseURI;
-    var l = {asked: asked, secs: 0, kids: [], sounds: [], top: 0, tall: []}, master = /#EXT-X-STREAM-INF/i.test(text), ranges = /#EXT-X-BYTERANGE/i.test(text);
+    var l = {asked: asked, secs: 0, kids: [], sounds: [], top: 0, tall: [], pieces: 0, start: '', of: null}, master = /#EXT-X-STREAM-INF/i.test(text), ranges = /#EXT-X-BYTERANGE/i.test(text);
     lists.delete(asked);
     lists.set(asked, l);
     if (lists.size > 60) lists.delete(lists.keys().next().value);
@@ -130,8 +134,16 @@ object PageStreams {
       else if (m = /^#EXT-X-STREAM-INF.*RESOLUTION=\d+x(\d+)/i.exec(t)) { l.top = Math.max(l.top, +m[1]); l.tall.push(+m[1]); }
       else if (/^#EXT-X-MEDIA:/i.test(t)) { if (m = /URI="([^"]+)"/i.exec(t)) l.sounds.push(whole(m[1], base)); }
       else if (/^#EXT-X-(KEY|MAP):/i.test(t)) { if (m = /URI="([^"]+)"/i.exec(t)) listed.set(whole(m[1], base), true); }
-      else if (t && t[0] !== '#') { t = whole(t, base); if (master) l.kids.push(t); else if (!ranges) listed.set(t, false); }
+      else if (t && t[0] !== '#') { t = whole(t, base); if (master) l.kids.push(t); else { if (!l.pieces++) l.start = nameOf(t); if (!ranges) listed.set(t, false); } }
     });
+    // Some sites read the list themselves, change it, and give it to the player as a file made in the page.
+    if (/^blob:/i.test(asked) && l.pieces) {
+      var same = Array.from(lists.values()).filter(function(m) { return m !== l && /^http/i.test(m.asked) && m.pieces === l.pieces && Math.abs(m.secs - l.secs) < 0.01; });
+      var sure = same.filter(function(m) { return m.start === l.start; });
+      if (sure.length > 1) sure = sure.filter(function(m) { return !m.taken; });
+      l.of = sure.length === 1 ? sure[0] : same.length === 1 ? same[0] : null;
+      if (l.of) l.of.taken = true;
+    }
   }
   function drop(u) {
     var b = kept.get(u);
@@ -158,13 +170,27 @@ object PageStreams {
   // order they came. Players that work with playlists, encrypted lists, disguised pieces or other viewers' data all
   // end here. A copy-protected video (DRM) is still locked at this point and is left alone.
   var records = [], blobs = new Map(), held = 0, count = 0, locked = new WeakSet(), MS = window.MediaSource;
+  // Parts of [r] the app has already.
+  function free(r) {
+    r.tracks.forEach(function(t, i) { while (t.parts.length && t.from < (r.took && r.took[i] || 0)) { held -= t.parts.shift().b.byteLength; t.from++; } });
+  }
+  // Too much is held: first what was watched before, then what was loaded ahead (the last of it first), and the video on
+  // screen only when there's nothing else.
+  function tidy() {
+    if (held <= HOLD) return;
+    records.forEach(free);
+    if (held <= HOLD) return;
+    var m = mainVideo(), on = m && recordFor(m), old = [], ahead = [];
+    records.forEach(function(r) { if (r !== on && !r.lost) (r.shown ? old : ahead).push(r); });
+    old.concat(ahead.reverse(), on && !on.lost ? [on] : []).some(function(r) { if (held <= HOLD) return true; letGo(r, 'big'); });
+  }
   function letGo(r, why) {
     r.tracks.forEach(function(t) { t.parts.forEach(function(p) { held -= p.b.byteLength; }); t.from += t.parts.length; t.parts = []; });
     r.lost = why;
   }
   if (MS && window.SourceBuffer) try { (function() {
     var url = URL.createObjectURL, add = MS.prototype.addSourceBuffer, of = new WeakMap(), tracks = new WeakMap();
-    var append = SourceBuffer.prototype.appendBuffer, abort = SourceBuffer.prototype.abort;
+    var append = SourceBuffer.prototype.appendBuffer, abort = SourceBuffer.prototype.abort, remove = SourceBuffer.prototype.remove;
     function recordOf(ms) {
       var r = of.get(ms);
       if (!r) {
@@ -212,8 +238,17 @@ object PageStreams {
       t.parts.push(p);
       t.r.bytes += p.b.byteLength;
       held += p.b.byteLength;
-      for (var i = 0; held > HOLD && i < records.length; i++) if (records[i] !== t.r && !records[i].lost) letGo(records[i], 'big');
-      if (held > HOLD) letGo(t.r, 'big');
+      tidy();
+    };
+    // Players throw away what lies behind them. With a [lead] that would be what is being watched.
+    SourceBuffer.prototype.remove = function(from, to) {
+      var t = tracks.get(this), b = this, at;
+      if (lead && t && !b.updating && recordFor(lead.v) === t.r && from < (at = clock.get.call(lead.v)) + 5 && to > at - 1) {
+        if (at - 1 > from + 0.1) return remove.call(b, from, at - 1);
+        setTimeout(function() { ['updatestart', 'update', 'updateend'].forEach(function(n) { b.dispatchEvent(new Event(n)); }); }, 0);
+        return;
+      }
+      return remove.apply(b, arguments);
     };
     SourceBuffer.prototype.abort = function() {
       abort.apply(this, arguments);
@@ -225,6 +260,40 @@ object PageStreams {
   function recordFor(v) {
     var s = v.currentSrc || v.src || '';
     return records.filter(function(r) { return (r.url && r.url === s) || (v.srcObject && r.ms.deref() === v.srcObject); }).pop();
+  }
+  // Players get half a minute or so ahead of the video and then wait. For its script the video [lead.v] is [lead.by]
+  // seconds further than it is, so it goes on to the end; what is seen and heard doesn't change.
+  var clock = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime'), lead = null;
+  function leadOff() {
+    var l = lead;
+    lead = null;
+    if (!l) return;
+    clearTimeout(l.timer);
+    try { delete l.v.currentTime; } catch (e) {}
+    if (l.was) try { clock.set.call(l.v, l.was.at); l.v.muted = l.was.muted; } catch (e) {}
+  }
+  function leadOn(v, step) {
+    var at = clock.get.call(v), end = at, long = isFinite(v.duration) ? v.duration : 0, l = lead, by;
+    if (l && l.v !== v) { leadOff(); l = null; }
+    for (var i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= end + 0.5 && v.buffered.end(i) > end) end = v.buffered.end(i);
+    if (!long || end >= long - 0.1) return leadOff();
+    if (!l) {
+      l = lead = {v: v, by: 0};
+      Object.defineProperty(v, 'currentTime', {configurable: true, enumerable: true, get: function() { return clock.get.call(v) + l.by; }, set: function(t) {
+        // The player's own small steps out of a gap are about a place the video isn't at.
+        if (l.by && Math.abs(t - clock.get.call(v) - l.by) < 2) return;
+        clock.set.call(v, t);
+      }});
+    }
+    clearTimeout(l.timer);
+    l.timer = setTimeout(leadOff, 3000);
+    if (step >= 9) {
+      if (!l.was) { l.was = {at: at, muted: v.muted}; v.muted = true; }
+      l.by = 0;
+      return clock.set.call(v, Math.max(0, Math.min(end - 0.1, long - 0.3)));
+    }
+    by = step === 1 ? long - end + 3 : step === 2 ? Math.max(long - end + 3, (end - at) * 0.6) : 1e9;
+    l.by = Math.max(0, Math.min(Math.max(by, l.by), Math.min(end - 0.7, long - 1.5) - at));
   }
   // How much of its video a record has (0 to 1).
   function share(r) {
@@ -277,8 +346,8 @@ object PageStreams {
     });
     near.sort(function(a, b) { return a.off - b.off; });
     near.forEach(function(n) {
-      var p = parentOf(n.l);
-      if (!groups.some(function(g) { return g.l === p.l; })) groups.push({l: p.l, kid: n.l, off: n.off, sure: p.sure});
+      var own = n.l.of || n.l, p = parentOf(own);
+      if (!groups.some(function(g) { return g.l === p.l; })) groups.push({l: p.l, kid: own, off: n.off, sure: p.sure});
     });
     if (!groups.length) return {l: null, sure: false, all: []};
     kid = groups[0];
@@ -301,14 +370,22 @@ object PageStreams {
       asked: l ? l.asked : '', doubt: l && !g.sure ? 1 : 0, top: l ? l.top : 0, tall: l ? l.tall : [], choices: l ? l.kids.length : 0, names: window === top ? names() : null,
       masters: Array.from(lists.values()).filter(function(l) { return l.kids.length > 1; }).map(function(l) { return l.asked; }).slice(-5), rec: r ? r.id : 0, bytes: r ? r.bytes : 0, lost: r ? r.lost : '', sw: navigator.serviceWorker && navigator.serviceWorker.controller ? 1 : 0
     };
-    if (r) r.last = all;
+    if (r) { r.last = all; r.shown = 1; }
     return all;
   }
   // Numbers for elements, to tell whether one is the same as before.
-  var numbers = new WeakMap(), nth = 0;
+  var numbers = new WeakMap(), nth = 0, slides = new Map();
   function number(e) {
-    if (!numbers.has(e)) numbers.set(e, ++nth);
+    if (!numbers.has(e)) {
+      numbers.set(e, ++nth);
+      slides.set(nth, new WeakRef(e));
+      if (slides.size > 80) slides.delete(slides.keys().next().value);
+    }
     return numbers.get(e);
+  }
+  // Those that are still on the page, but not to be seen.
+  function away() {
+    return Array.from(slides.keys()).filter(function(n) { var e = slides.get(n).deref(); return e && e.isConnected && e.getBoundingClientRect().height > 0 && area(e) < innerWidth * innerHeight / 10; }).map(String);
   }
   // Which of [items] ({id, title, cover, secs, urls}) is on screen: told by the list its player uses, and by what
   // the page has written around the video (its id in some attribute, its picture, its title).
@@ -357,8 +434,8 @@ object PageStreams {
     return {
       status: 200, page: location.href, item: top >= 3 && !twice ? best : '', sure: strong && !twice ? 1 : 0, cur: srcOf(v), secs: d, head: names(box).head,
       // The place on the page with what is written there: still the same when a player only starts over.
-      slot: slot.length && d ? slot.join() + '|' + Math.round(d * 10) + '|' + text.replace(/[\d\s:.,]+/g, '').slice(0, 300) : '',
-      list: itself ? (/\.m3u8/i.test(itself) ? itself : '') : l.sure ? l.l.asked : '', maybe: itself ? [] : l.all.slice(0, 4)
+      away: away(), slot: slot.length && d ? slot.join() + '|' + Math.round(d * 10) + '|' + text.replace(/[\d\s:.,]+/g, '').slice(0, 300) : '',
+      list: itself ? (/\.m3u8/i.test(itself) ? itself : '') : l.sure && /^http/i.test(l.l.asked) ? l.l.asked : '', maybe: itself ? [] : l.all.filter(function(u) { return /^http/i.test(u); }).slice(0, 4)
     };
   }
   function play(v) {
@@ -385,11 +462,15 @@ object PageStreams {
     var ms = r.ms.deref(), v = videos().filter(function(v) { return recordFor(v) === r; })[0];
     if (ms && isFinite(ms.duration) && ms.duration > 0) r.long = ms.duration;
     if (r.long) s.length = r.long;
-    s.at = v ? v.currentTime : 0;
+    s.at = v ? clock.get.call(v) : 0;
+    s.there = v ? 1 : 0;
     s.ended = ms && ms.readyState === 'ended' ? 1 : 0;
     s.more = 0;
+    if (!alone && v && q.push) try { leadOn(v, q.push); } catch (e) {}
+    r.took = q.done || [];
     r.tracks.forEach(function(t, i) {
       var from = q.done && q.done[i] || 0;
+      if (from < t.from) s.lost = s.lost || 'big';
       // Nobody else needs these again, and the app has them.
       if (alone) while (t.from < from && t.parts.length) { held -= t.parts.shift().b.byteLength; t.from++; }
       for (var j = Math.max(from - t.from, 0); j < t.parts.length; j++) {
@@ -411,6 +492,12 @@ object PageStreams {
     }
     reply(q, s, all.buffer);
   }
+  // The numbers in the page's address.
+  function ids() {
+    var out = [];
+    try { new URLSearchParams(location.search).forEach(function(v, k) { if (/(^|_)(id|idx|no|seq|code)$/i.test(k) && v.length > 1) out.push(v); }); } catch (e) {}
+    return out;
+  }
   function look(text, from, asked) {
     if (typeof text !== 'string' || text.length > 4000000) return;
     // A playlist only lists its own pieces: it goes to the app as it is, with where it came from.
@@ -419,7 +506,11 @@ object PageStreams {
       noteList(text, from, asked);
       return tell({playlist: text, from: from || '', asked: asked});
     }
-    if (!/\.m3u8/i.test(text)) return;
+    if (!/\.m3u8/i.test(text)) {
+      // Data about the page's own video without its address can still have its name.
+      if (window === top && text.length < 1000000 && /^\uFEFF?\s*[\[{]/.test(text) && /name|title|subject/i.test(text) && ids().some(function(i) { return text.indexOf(i) >= 0; })) tell({from: from || '', data: text});
+      return;
+    }
     if (/^\uFEFF?\s*[\[{]/.test(text)) return tell({from: from || '', data: text});
     var list = [];
     find(text, document.baseURI, list);
@@ -466,6 +557,10 @@ object PageStreams {
     if (q.play || q.state) return reply(q, state(q.src), null);
     if (q.which) return reply(q, which(q.which), null);
     if (q.record) return record(q);
+    if (q.html) return get.call(window, location.href, {credentials: 'same-origin'}).then(function(r) { return r.ok ? r.text() : ''; }).then(function(t) {
+      var d = new DOMParser().parseFromString(t, 'text/html');
+      reply(q, {status: 200, page: location.href, names: {og: meta('og:title', d) || meta('twitter:title', d), doc: d.title, site: meta('og:site_name', d)}}, null);
+    }).catch(function(x) { reply(q, {status: 0, error: String(x)}, null); });
     if (q.blob) {
       var v = mainVideo(), f = v && blobs.get(v.currentSrc || v.src);
       if (!f) return reply(q, {status: 0, error: 'no file'}, null);

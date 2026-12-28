@@ -61,4 +61,13 @@ class TitlesTest {
         val nested = """[{"title":"바깥 제목","media":{"id":77,"hls":"https://cdn.tv/77/items1.m3u8"}},{"title":"남의 제목","media":{"id":78,"hls":"https://cdn.tv/78/items1.m3u8"}}]"""
         assertEquals("바깥 제목", PageData.streams(nested, page, api).title)
     }
+
+    @Test
+    fun theNameInThePageAsTheServerSendsIt() {
+        val p = Titles.ofHtml("""<html><head><title>프리미엄 | 사이트TV</title><META content="여름밤 산책 &amp; 야시장 &#39;1부&#39;" property="og:title"/><meta property='og:site_name' content='사이트TV'></head></html>""")
+        assertEquals("여름밤 산책 & 야시장 '1부'", p.og)
+        assertEquals("여름밤 산책 & 야시장 '1부'", Titles.pick(p, null, "site.tv"))
+        assertEquals("프리미엄 | 사이트TV", p.doc)
+        assertEquals(null, Titles.pick(Titles.ofHtml("<title>확인 중</title>"), null, "site.tv"))
+    }
 }

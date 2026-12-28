@@ -302,14 +302,17 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
     val title by tab.title.collectAsStateWithLifecycle()
     val url by tab.url.collectAsStateWithLifecycle()
     val post by tab.post.collectAsStateWithLifecycle()
+    val short by tab.short.collectAsStateWithLifecycle()
     val ready = info is InfoState.Ready
     // Something to download: a video found by its address, one the page played, or an Instagram post's photos.
     val count = when {
         post?.hasPhotos == true -> post!!.items.size
-        ready || found.isNotEmpty() -> 1
+        // A short on screen can always be downloaded: its number or what plays is enough.
+        ready || found.isNotEmpty() || short?.let(tab::canTake) == true -> 1
         else -> 0
     }
     val active = count > 0
+    var looking by remember { mutableStateOf(false) }
     val bounce = remember { Animatable(1f) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(active) {
@@ -323,24 +326,13 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
             Modifier.size(60.dp).shadow(if (active) 10.dp else 4.dp, CircleShape).clip(CircleShape)
                 .then(if (active) Modifier.background(accents.fab) else Modifier.background(accents.fabIdle))
                 .clickable {
-                    scope.launch {
-                        // In a feed: which of its videos is on screen now, not which one the address is about.
-                        tab.settleShort()
-                        tab.lookUpNow()
-                        val s = tab.short.value
-                        val known = s?.let { tab.known(it.video) }
-                        val ua = tab.view?.settings?.userAgentString
-                        openSheet(
-                            if (s != null && known != null) SheetRequest(
-                                // All about this one video: the feed may go on to the next by itself.
-                                url = s.page, origin = Origin.BROWSER, name = known.name, referer = s.page, userAgent = ua,
-                                found = known.found.value, live = known.found, hints = known.hints,
-                                info = tab.info, pageImage = tab.pageImage.value, feed = true, video = s.video, trace = tab.trace(),
-                            ) else SheetRequest(
-                                url = url, origin = Origin.BROWSER, pageTitle = Titles.clean(title), name = tab.name, referer = url, userAgent = ua,
-                                found = found, live = tab.found, hints = tab.hints, info = tab.info, pageImage = tab.pageImage.value,
-                            ),
-                        )
+                    if (!looking) scope.launch {
+                        looking = true
+                        try {
+                            openSheet(requestFor(tab))
+                        } finally {
+                            looking = false
+                        }
                     }
                 }
                 .semantics { contentDescription = "이 페이지 영상 받기" },
@@ -348,7 +340,7 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
         ) {
             Icon(AppIcons.Download, contentDescription = null, tint = accents.onFab, modifier = Modifier.size(28.dp))
         }
-        if (info is InfoState.Loading && post?.hasPhotos != true) {
+        if (looking || (info is InfoState.Loading && post?.hasPhotos != true)) {
             CircularProgressIndicator(Modifier.size(60.dp), color = MaterialTheme.colorScheme.primary, strokeWidth = 2.5.dp)
         }
         if (active) {
@@ -361,6 +353,30 @@ private fun DownloadButton(tab: WebTab, modifier: Modifier) {
             }
         }
     }
+}
+
+/** What the sheet is opened with for the page (or the short) that [tab] shows right now. */
+private suspend fun requestFor(tab: WebTab): SheetRequest {
+    // In a feed: which of its videos is on screen now, not which one the address is about.
+    tab.settleShort()
+    tab.lookUpNow()
+    val s = tab.short.value
+    val ua = tab.view?.settings?.userAgentString
+    if (s != null) {
+        // All about this one video: the feed may go on to the next by itself.
+        val known = tab.known(s.video)
+        return SheetRequest(
+            url = s.page, origin = Origin.BROWSER, name = known.name, referer = s.page, userAgent = ua,
+            found = known.found.value, live = known.found, hints = known.hints,
+            pageImage = tab.pageImage.value, feed = true, video = s.video, trace = tab.trace(), ready = tab.canTake(s),
+            retry = { openSheet(requestFor(tab)) },
+        )
+    }
+    val url = tab.url.value
+    return SheetRequest(
+        url = url, origin = Origin.BROWSER, pageTitle = Titles.clean(tab.title.value), name = tab.name, referer = url, userAgent = ua,
+        found = tab.found.value, live = tab.found, hints = tab.hints, info = tab.info, pageImage = tab.pageImage.value,
+    )
 }
 
 /** The page a new tab shows. */

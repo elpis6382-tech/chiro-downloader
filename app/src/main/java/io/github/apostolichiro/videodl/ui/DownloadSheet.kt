@@ -74,7 +74,6 @@ import io.github.apostolichiro.videodl.engine.Web
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import io.github.apostolichiro.videodl.Texts
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -94,12 +93,13 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
     val shared by flow.collectAsStateWithLifecycle()
     var own by remember(req) { mutableStateOf<InfoState?>(null) }
     LaunchedEffect(req) {
-        if (req.info == null) {
+        if (req.info == null && !req.feed) {
             own = InfoState.Loading
             own = Infos.fetch(ctx, req.url, req.referer, req.userAgent)
         }
     }
-    val info = if (req.info != null) shared ?: InfoState.Loading else own ?: InfoState.Loading
+    // (Nobody but the browser knows anything about a short.)
+    val info = if (req.feed) InfoState.Failed("") else if (req.info != null) shared ?: InfoState.Loading else own ?: InfoState.Loading
     val preview = (info as? InfoState.Ready)?.preview
     // What the browser found on the page, also when it only turns up while the sheet is open.
     var found by remember(req) { mutableStateOf(req.found) }
@@ -175,10 +175,12 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
 
             // What "최고 화질" comes to for this video, once the lookup knows.
             // An ordinary page with nothing to download yet: its address alone isn't a video.
-            val nothingYet = ordinary && !streamNow && preview == null && photos == null && dup == null
+            val nothingYet = ordinary && !streamNow && preview == null && photos == null && dup == null && !req.ready
             val best = preview?.choices?.get(Quality.BEST)
             val detail = when {
                 photos != null -> photos.summary
+                // (Addresses that may be another short's say nothing about this one.)
+                req.feed && hints.own.isEmpty() -> ""
                 streamNow -> listOfNotNull(pick?.height?.let { "${it}p" }, pick?.seconds?.let { "길이 " + durationText(it.toLong()) }).joinToString(" · ")
                 info is InfoState.Loading -> "확인 중…"
                 best != null -> listOfNotNull(Estimate.resLabel(best.res), best.bytes?.let { "약 " + Fmt.size(it) }).joinToString(" · ")
@@ -202,8 +204,8 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
             }
 
             if (checked != null) Text(
-                "확인용: ${Feed.numberOf(video)?.let { "${it}번" } ?: "번호 모름"} · 기준 $video · $checked",
-                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                "확인용: ${Feed.numberOf(video)?.let { "${it}번" } ?: "번호 모름"} · 기준 $video · 찾은 주소 ${found.size}개 · ${if (req.ready || found.isNotEmpty()) "버튼 켜짐" else "버튼 꺼짐 (번호도 재생 중인 영상도 없음)"} · $checked",
+                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant, maxLines = 4, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(top = 10.dp, start = 4.dp).clickable { app.copy("${req.trace}\n중복 검사: $checked\n제목: ${name ?: "없음"}") },
             )
 
@@ -212,6 +214,7 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                 dup != null && done -> if (photos != null) "받은 사진 보기" else "받은 영상 보기"
                 dup != null -> "받는 중 보기"
                 photos != null -> if (photos.items.size == 1) "사진 다운로드" else "${photos.items.size}개 모두 다운로드"
+                nothingYet && req.feed -> "다시 찾기"
                 nothingYet -> if (info is InfoState.Loading) "영상 찾는 중…" else "영상을 먼저 재생해 주세요"
                 !streamNow && preview?.isPlaylist == true -> "${preview.playlistCount}개 모두 다운로드"
                 else -> "다운로드"
@@ -224,6 +227,7 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                         when {
                             d != null && done -> close { d.files.firstOrNull()?.let { f -> app.play(d, f) } }
                             d != null -> close { Store.tab.value = Store.TAB_PROGRESS }
+                            nothingYet && req.retry != null -> scope.launch { req.retry.invoke() }
                             nothingYet -> close()
                             photos != null -> start(
                                 NewJob(
@@ -231,21 +235,31 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                                     userAgent = req.userAgent, title = photos.title, thumbnail = photos.cover,
                                 ),
                             )
+                            req.feed -> scope.launch {
+                                // By what was on screen when the button was pressed, whatever the feed shows by now. The
+                                // addresses only when they are this video's for sure, or when there is no number to go by.
+                                val sure = req.hints?.value?.own.orEmpty().toList()
+                                val chosen = sure.ifEmpty { null }
+                                    ?: if (Feed.numberOf(video) != null) emptyList() else ranked?.map { it.url }?.ifEmpty { null } ?: found
+                                start(
+                                    NewJob(
+                                        url = chosen.firstOrNull() ?: req.url, quality = quality, origin = Origin.STREAM, referer = req.url,
+                                        pageTitle = name, userAgent = req.userAgent, fallbacks = chosen.drop(1), title = name, thumbnail = req.pageImage,
+                                        mediaReferer = chosen.firstOrNull()?.let(MediaRequests::refererOf), video = video,
+                                        trace = "${req.trace}\n중복 검사: $checked", guess = sure.isEmpty(),
+                                    ),
+                                )
+                            }
                             streamNow -> scope.launch {
                                 // Pressed before the right video was picked: pick it now (a moment at most).
-                                // (In a feed the site's data has said which addresses are this video's.)
-                                // (The site may still be answering which those are.)
-                                if (req.feed && hints.own.isEmpty()) withTimeoutOrNull(2_500) { req.hints?.first { it.own.isNotEmpty() } }
-                                val own = if (req.feed) req.hints?.value?.own.orEmpty().toList() else emptyList()
-                                val chosen = own.ifEmpty { null } ?: ranked?.map { it.url }?.ifEmpty { null }
+                                val chosen = ranked?.map { it.url }?.ifEmpty { null }
                                     ?: withTimeoutOrNull(3_000) { choose() }?.map { it.url }?.ifEmpty { null } ?: found
                                 start(
                                     NewJob(
                                         url = chosen.first(), quality = quality, origin = Origin.STREAM, referer = req.url,
                                         pageTitle = name, userAgent = req.userAgent, fallbacks = chosen.drop(1),
                                         title = name, thumbnail = req.pageImage ?: quick?.image ?: preview?.thumbnail,
-                                        mediaReferer = MediaRequests.refererOf(chosen.first()), video = video,
-                                        trace = if (checked != null) "${req.trace}\n중복 검사: $checked" else null, guess = req.feed && own.isEmpty(),
+                                        mediaReferer = MediaRequests.refererOf(chosen.first()),
                                     ),
                                 )
                             }
@@ -293,6 +307,13 @@ private fun Header(info: InfoState, req: SheetRequest, quick: QuickMeta.Meta?, n
                     listOfNotNull(photos.owner?.let { "@$it" }, photos.summary).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall, color = colors.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 3.dp),
+                )
+            } else if (req.feed) {
+                val ok = req.ready || found.isNotEmpty()
+                Text(
+                    if (ok) "지금 화면에 있는 쇼츠를 받아요"
+                    else "지금 화면의 쇼츠를 알아내지 못했어요. 이 창을 닫고 영상을 한 번 재생한 뒤 다시 누르거나 [다시 찾기]를 눌러 주세요.",
+                    style = MaterialTheme.typography.bodySmall, color = if (ok) colors.tertiary else colors.error, modifier = Modifier.padding(top = 3.dp),
                 )
             } else if (ordinary && !streamNow && info !is InfoState.Ready) {
                 Text(

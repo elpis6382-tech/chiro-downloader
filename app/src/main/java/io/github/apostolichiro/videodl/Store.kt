@@ -121,6 +121,10 @@ data class SheetRequest(
     val feed: Boolean = false,
     val video: String? = null,
     val trace: String? = null,
+    /** The video can be downloaded, also without an address for it. */
+    val ready: Boolean = false,
+    /** Looks for the video once more, and opens the sheet anew. */
+    val retry: (suspend () -> Unit)? = null,
 )
 
 sealed interface EngineState {

@@ -139,4 +139,16 @@ class PageDataTest {
         assertEquals("DRM으로 보호된 영상이라 받을 수 없어요.", Errors.korean(io.github.apostolichiro.videodl.engine.Recording.Protected().message))
         assertTrue("[복사]" in Errors.korean("페이지: browser: TypeError: Failed to fetch / 영상 서버 주소: browser: 답을 읽지 못함"))
     }
+
+    @Test
+    fun aNameWithoutAStream() {
+        val page = "https://site.tv/premium/?_Action=items&items_id=1378"
+        val data = """{"code":0,"user":{"id":1378,"nickname":"남의 이름","name":"남의 이름"},"rows":[{"items_id":"1377","items_name":"앞 영상"},{"items_id":"1378","items_name":"여름밤 산책 1부","author":{"name":"작성자"}}]}"""
+        assertEquals("여름밤 산책 1부", PageData.titleById(data, page))
+        assertEquals("제목", PageData.titleById("""{"data":{"id":1378,"title":"제목"}}""", page))
+        // A number that happens to be the same is something else's.
+        assertEquals(null, PageData.titleById("""{"comments":[{"id":1378,"name":"댓글 쓴 사람"}]}""", page))
+        assertEquals(null, PageData.titleById("""{"rows":[{"items_id":1377,"items_name":"앞 영상"}]}""", page))
+        assertEquals(null, PageData.titleById(data, "https://site.tv/premium/"))
+    }
 }

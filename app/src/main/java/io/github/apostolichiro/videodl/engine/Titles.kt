@@ -41,6 +41,26 @@ object Titles {
         return t.take(200)
     }
 
+    private val metaTag = Regex("""<meta\b[^>]*>""", RegexOption.IGNORE_CASE)
+    private fun attribute(tag: String, name: String) =
+        Regex("""\b$name\s*=\s*("([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE).find(tag)?.let { it.groupValues[2] + it.groupValues[3] }
+    private fun plain(s: String) = Regex("""&(#x?[0-9a-fA-F]+|\w+);""").replace(s) { m ->
+        val e = m.groupValues[1]
+        when {
+            e.startsWith("#x", true) -> e.drop(2).toIntOrNull(16)?.let { String(Character.toChars(it)) }
+            e.startsWith("#") -> e.drop(1).toIntOrNull()?.let { String(Character.toChars(it)) }
+            else -> mapOf("amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'", "nbsp" to " ", "middot" to "·", "hellip" to "…")[e.lowercase()]
+        } ?: m.value
+    }
+
+    /** What the page [html] calls itself, as the server sent it. */
+    fun ofHtml(html: String): Page {
+        val tags = metaTag.findAll(html).map { it.value }.take(200).toList()
+        fun meta(name: String) = tags.firstOrNull { (attribute(it, "property") ?: attribute(it, "name")).equals(name, true) }?.let { attribute(it, "content") }?.let(::plain)?.ifBlank { null }
+        val doc = Regex("""<title\b[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)).find(html)?.groupValues?.get(1)?.let(::plain)
+        return Page(og = meta("og:title") ?: meta("twitter:title"), doc = doc, site = meta("og:site_name"))
+    }
+
     private val GENERIC = setOf("영상", "동영상", "비디오", "video", "쇼츠", "short", "shorts", "홈", "home")
 
     /** The video's name out of what is known, in this order: og:title, the site's data ([api]), the text's heading, the window's title. */
