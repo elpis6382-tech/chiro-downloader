@@ -39,7 +39,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 import io.github.apostolichiro.videodl.AppRelease
 import io.github.apostolichiro.videodl.Job
 import io.github.apostolichiro.videodl.NewJob
@@ -85,7 +90,6 @@ fun openSheet(r: SheetRequest) {
 fun AppRoot(app: AppActions, tabs: Tabs) {
     val tab by Store.tab.collectAsStateWithLifecycle()
     val jobs by Store.jobs.collectAsStateWithLifecycle()
-    val notice by Store.notice.collectAsStateWithLifecycle()
     val sheet by Store.sheet.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     val running = jobs.count { it.status.active || it.status == Status.QUEUED }
@@ -96,10 +100,16 @@ fun AppRoot(app: AppActions, tabs: Tabs) {
     val barHidden by tabs.barHidden.collectAsStateWithLifecycle()
     val onWebPage = tab == Store.TAB_HOME && pageUrl.isNotEmpty()
 
-    LaunchedEffect(notice) {
-        val n = notice ?: return@LaunchedEffect
-        Store.notice.value = null
-        snackbar.showSnackbar(n)
+    // Taken from the flow, not from state: an effect that is keyed on the message ends, and takes it off the screen,
+    // the moment the message is cleared. What happens while the app isn't on screen is told when it's back.
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            Store.notice.filterNotNull().collectLatest { n ->
+                Store.notice.value = null
+                snackbar.showSnackbar(n)
+            }
+        }
     }
 
     Scaffold(

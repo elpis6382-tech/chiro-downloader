@@ -212,7 +212,7 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
 
             dup?.let {
                 Text(
-                    if (done) (if (photos != null) "이미 받은 게시물이에요" else "이미 받은 영상이에요") else "지금 받고 있어요",
+                    if (done) (if (photos != null) "이미 받은 게시물이에요" else "이미 받은 영상이에요") else if (it.status == Status.PAUSED) "받다가 멈춰 있어요 (일시정지했거나 앱이 꺼졌어요)" else "지금 받고 있어요",
                     style = MaterialTheme.typography.bodySmall, color = colors.tertiary, fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(top = 12.dp, start = 4.dp),
                 )
@@ -229,6 +229,7 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
             Spacer(Modifier.height(14.dp))
             val label = when {
                 dup != null && done -> if (photos != null) "받은 사진 보기" else "받은 영상 보기"
+                dup?.status == Status.PAUSED -> "이어서 받기"
                 dup != null -> "받는 중 보기"
                 photos != null -> if (photos.items.size == 1) "사진 다운로드" else "${photos.items.size}개 모두 다운로드"
                 nothingYet && req.feed -> "다시 찾기"
@@ -243,9 +244,13 @@ fun DownloadSheet(req: SheetRequest, app: AppActions) {
                         val d = dup
                         when {
                             d != null && done -> close { d.files.firstOrNull()?.let { f -> app.play(d, f) } }
+                            d?.status == Status.PAUSED -> close {
+                                app.resume(d.id)
+                                Store.notice.value = Downloads.duplicateNotice(d)
+                            }
                             d != null -> close { Store.tab.value = Store.TAB_PROGRESS }
                             nothingYet && req.retry != null -> scope.launch { req.retry.invoke() }
-                            nothingYet -> close()
+                            nothingYet -> close { Store.notice.value = "이 페이지에서 아직 영상을 못 찾았어요. 영상을 재생한 뒤 다시 눌러 주세요." }
                             photos != null -> start(
                                 NewJob(
                                     url = req.url, quality = quality, origin = req.origin, referer = req.referer, pageTitle = req.pageTitle,

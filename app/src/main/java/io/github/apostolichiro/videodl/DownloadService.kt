@@ -804,6 +804,8 @@ class DownloadService : Service() {
     }
 
     private fun fail(id: String, message: String, detail: String?) {
+        // (The system's own notification may be switched off, and people stay on the page they are on.)
+        Store.notice.value = "못 받았어요: $message ([받는 중]에서 다시 시도할 수 있어요)"
         Store.update(id, persist = true) { it.copy(status = Status.FAILED, error = message, detail = detail, progress = null, speed = null, etaSec = null, step = null) }
         Store.get(id)?.let { Notifs.finished(this, it) }
     }

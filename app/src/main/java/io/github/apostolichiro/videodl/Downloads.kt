@@ -68,7 +68,11 @@ object Downloads {
 
     /** What to tell the person instead of downloading [dup] again. */
     fun duplicateNotice(dup: Job): String =
-        if (dup.status == Status.DONE) "이미 받은 영상이에요: ${Texts.title(dup)}" else "이미 받고 있어요: ${Texts.title(dup)}"
+        when (dup.status) {
+            Status.DONE -> "이미 받은 영상이에요: ${Texts.title(dup)}"
+            Status.PAUSED -> "멈춰 있던 다운로드를 이어서 받아요: ${Texts.title(dup)}"
+            else -> "이미 받고 있어요: ${Texts.title(dup)}"
+        }
 
     fun start(ctx: Context, n: NewJob): Job {
         val job = Store.add(n)

@@ -245,12 +245,19 @@ class MainActivity : ComponentActivity(), FullscreenHost {
     /** Every download the app starts comes through here; the same video is never downloaded twice. */
     private fun start(n: NewJob) {
         Downloads.duplicateOf(this, n)?.let {
+            // One that was stopped (by hand, or because the app was closed) goes on: pressing the button means that.
+            if (it.status == Status.PAUSED) {
+                Store.resume(it.id)
+                DownloadService.start(this)
+            }
             Store.notice.value = Downloads.duplicateNotice(it)
             return
         }
         askNotificationsOnce()
+        val busy = Store.jobs.value.count { it.status.active || it.status == Status.QUEUED }
         Downloads.start(this, n)
-        Store.notice.value = "다운로드를 시작했어요. [받는 중]에서 볼 수 있어요."
+        Store.notice.value = if (busy < Store.maxParallel) "다운로드를 시작했어요. [받는 중]에서 볼 수 있어요."
+        else "앞에 받는 영상이 ${busy}개 있어서 순서를 기다려요. [받는 중]에서 볼 수 있어요."
     }
 
     /** Videos and songs open in the app's own player (with the others from the list as next/previous). */
