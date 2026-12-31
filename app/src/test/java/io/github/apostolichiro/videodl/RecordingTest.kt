@@ -61,6 +61,19 @@ class RecordingTest {
     }
 
     @Test
+    fun goesOnWithAnotherPlayer() {
+        val r = recording()
+        val sound = "audio/mp4; codecs=\"mp4a\""
+        r.add(part(init, 1) + part(piece(0), 1) + part(piece(1).copyOf(60), 1), listOf(sound) + video)
+        assertEquals(1.0, r.video!!.edge, 0.01)
+        // The page was opened again: half a part is void, and its tracks come in another order.
+        r.goOn()
+        r.add(part(init) + part(piece(1)) + part(piece(2)) + part(piece(3)), video + sound)
+        assertEquals(4.0, r.video!!.edge, 0.01)
+        assertArrayEquals(init + piece(0) + piece(1) + piece(2) + piece(3), r.result())
+    }
+
+    @Test
     fun readsPartsThatEndAnywhere() {
         val r = recording()
         val all = init + piece(0) + piece(1) + piece(2) + piece(3)

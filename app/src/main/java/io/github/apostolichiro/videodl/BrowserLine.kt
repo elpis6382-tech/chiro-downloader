@@ -29,6 +29,7 @@ import io.github.apostolichiro.videodl.engine.Fmt
 import io.github.apostolichiro.videodl.engine.LineMessage
 import io.github.apostolichiro.videodl.engine.Links
 import io.github.apostolichiro.videodl.engine.PageData
+import io.github.apostolichiro.videodl.engine.Moves
 import io.github.apostolichiro.videodl.engine.PageStreams
 import io.github.apostolichiro.videodl.engine.Recording
 import io.github.apostolichiro.videodl.engine.Sniff
@@ -405,6 +406,8 @@ object BrowserLine {
         /** The address the browser plays by itself. */
         val address get() = info.optString("address").takeIf { kind == Kind.ITSELF && it.isNotEmpty() }
         val locked get() = info.optInt("locked") == 1
+        /** The site has a service worker: a script that can answer the page's requests in the server's place. */
+        val worker get() = info.optInt("sw") == 1
         val endless get() = info.optInt("endless") == 1
         val length get() = info.optDouble("length", 0.0)
         /** How much of the video its player has already handed over (0 to 1). */
@@ -530,102 +533,179 @@ object BrowserLine {
         return null
     }
 
+    /** Only the first [had] of [all] seconds could be had. */
+    class Partial(val had: Double, val all: Double, message: String) : IOException(message)
+
     /**
      * Takes the video [l] plays as its player handed it to the browser, and makes an MP4 of it in [dir]. In a page
-     * out of sight ([visit]) the video is moved on to what is still missing. In a tab someone may be watching: there
-     * its player is only made to believe so ([push]), or, when nothing else is left ([firm]), the video is moved for a moment.
-     * Without [push] only a video that is all there already (or soon) is taken. [progress]: seconds had, of all; bytes.
+     * out of sight ([visit]) the video is moved on to what is still missing, and with [again] the page is opened anew
+     * to go on where the last one got stuck. In a tab someone may be watching: there its player is only made to believe
+     * so ([push]), or, when nothing else is left, the video is moved for a moment ([firm]) or all the way through
+     * ([drive]), and then put back. Without any of that only a video that is all there already (or soon) is taken.
+     * [progress]: seconds had, of all; bytes.
      */
-    fun record(l: Look, visit: Boolean, push: Boolean, firm: Boolean, dir: File, stopped: () -> Boolean, note: (String) -> Unit, progress: (Double, Double, Long) -> Unit): Recording {
+    fun record(
+        l: Look, visit: Boolean, push: Boolean, firm: Boolean, dir: File, stopped: () -> Boolean, note: (String) -> Unit,
+        drive: Boolean = false, again: (() -> Look)? = null, progress: (Double, Double, Long) -> Unit,
+    ): Recording {
         if (l.locked) throw Recording.Protected()
+        var from = l.from
         var rec = l.info.optInt("rec")
         var recording = Recording(dir)
         val done = mutableMapOf<Int, Int>()
-        var grew = SystemClock.elapsedRealtime()
-        var advanced = grew
+        val began = SystemClock.elapsedRealtime()
+        val moves = if (visit || drive) Moves(began, again != null) else null
+        var advanced = began
         var edge = 0.0
+        var length = l.length
         var seek: Double? = null
-        var seeks = 0
         var restarts = 0
+        // The player started over: how long the video was that it had before.
+        var before = 0.0
         // The player is made to get the rest from the start: see [PageStreams.HOOK].
         var step = if (push && l.have < 0.97) 1 else 0
         var pushed = 0
-        val began = SystemClock.elapsedRealtime()
         // How long the site's server was what everyone waited for.
         var server = 0L
         var last = began
+        var mark = 0.0
+        fun line() = "%.0f초 중 %.0f초까지 받음 (%s, %.0f초 걸림".format(length, edge, Fmt.size(recording.bytes), (SystemClock.elapsedRealtime() - began) / 1000.0) +
+            (moves?.let { ", 마지막으로 옮긴 위치 %.0f초, 옮김 ${it.count}번, 페이지 ${it.visits}번 엶".format(it.last) } ?: "") + ")"
+
+        /** Opens the page anew to go on where this one got stuck, or gives up. */
+        fun renew(why: String) {
+            var reason = why
+            while (true) {
+                if (moves == null || again == null || !moves.again()) throw Partial(edge, length, reason)
+                note("${line()} - $reason: 페이지를 다시 열어 이어 받음")
+                for (i in 1..20 * moves.fruitless) {
+                    if (stopped()) throw Direct.Stopped()
+                    Thread.sleep(100)
+                }
+                val n = try {
+                    again()
+                } catch (e: IOException) {
+                    reason = e.message ?: e.toString()
+                    continue
+                }
+                if (n.locked) throw Recording.Protected()
+                if (n.kind != Kind.SCRIPT || kotlin.math.abs(n.length - length) > maxOf(2.0, length * 0.02)) {
+                    reason = "다시 연 페이지에서 다른 것이 재생됨 (%.0f초)".format(n.length)
+                    continue
+                }
+                from = n.from
+                rec = n.info.optInt("rec")
+                recording.goOn()
+                done.clear()
+                seek = null
+                moves.opened(SystemClock.elapsedRealtime())
+                return
+            }
+        }
         try {
             while (true) {
                 if (stopped()) throw Direct.Stopped()
                 val q = JSONObject().put("record", 1).put("rec", rec).put("done", JSONArray((0 until (done.keys.maxOrNull() ?: -1) + 1).map { done[it] ?: 0 }))
                 seek?.let { q.put("seek", it) }
                 if (step > 0) q.put("push", step)
+                if (drive) q.put("drive", 1)
                 seek = null
-                val r = ask(l.from, q, 30_000, stopped)
+                val r = try {
+                    ask(from, q, 30_000, stopped)
+                } catch (e: Lost) {
+                    if (again == null) throw e
+                    renew(e.message ?: "페이지가 사라짐")
+                    continue
+                }
                 val o = r.info
                 if (o.optInt("locked") == 1) throw Recording.Protected()
                 if (o.optInt("endless") == 1) throw IOException("is live")
-                val mimes = o.optJSONArray("tracks")?.let { a -> List(a.length()) { a.getString(it) } } ?: throw IOException("플레이어가 넣은 데이터가 없음")
+                val mimes = o.optJSONArray("tracks")?.let { a -> List(a.length()) { a.getString(it) } }
+                if (mimes == null) {
+                    if (again == null) throw IOException("플레이어가 넣은 데이터가 없음")
+                    renew("플레이어가 넣은 데이터가 없음")
+                    continue
+                }
                 rec = o.getInt("rec")
-                if (o.optString("lost").isNotEmpty()) throw IOException("페이지가 적어 둔 데이터가 이미 지워짐 (${Fmt.size(recording.bytes)}까지 받고 버림)")
+                if (o.optString("lost").isNotEmpty()) {
+                    if (again == null) throw IOException("페이지가 적어 둔 데이터가 이미 지워짐 (${Fmt.size(recording.bytes)}까지 받고 버림)")
+                    renew("페이지가 적어 둔 데이터가 지워짐")
+                    continue
+                }
+                val long = o.optDouble("length", 0.0)
+                if (before > 0 && long > 0) {
+                    // Only the same video can go on where the last one stopped. (An advertisement was before it, or comes in between.)
+                    if (kotlin.math.abs(long - before) > maxOf(1.0, before * 0.01)) {
+                        if (again != null && edge > 60) {
+                            before = 0.0
+                            renew("플레이어가 다른 영상으로 넘어감")
+                            continue
+                        }
+                        recording.close()
+                        recording = Recording(dir)
+                        edge = 0.0
+                    }
+                    before = 0.0
+                }
+                if (long > 0) length = long
                 recording.add(r.data, mimes).forEach { (i, n) -> done[i] = (done[i] ?: 0) + n }
                 val now = SystemClock.elapsedRealtime()
-                if (r.data.isNotEmpty()) grew = now
                 val busy = o.optInt("busy") > 0
                 if (busy) server += now - last
                 last = now
                 pushed = maxOf(pushed, o.optInt("step"))
                 if (o.optInt("more") == 1) continue
-                val length = o.optDouble("length", 0.0)
-                val e = recording.edge(mimes.size)
+                val e = if (r.data.isNotEmpty() || edge == 0.0) recording.edge(mimes.size) else edge
                 if (e > edge + 0.01) advanced = now
                 edge = e
                 progress(edge, length, recording.bytes)
+                if (moves != null && length > LONG_S && edge >= mark + maxOf(60.0, length / 8)) {
+                    mark = edge
+                    note(line())
+                }
+                val to = moves?.next(now, r.data.isNotEmpty(), edge, o.optDouble("at", 0.0), length, o.optInt("busy"), o.optInt("bad"))
                 // Its player is still in the page, also when that shows another video by now.
                 val there = o.optInt("there") == 1
-                val stuck = now - advanced > if (visit) STUCK_MS else if (push && there) (if (busy) 2 * PUSH_STUCK_MS else PUSH_STUCK_MS) else TAB_STUCK_MS
-                if (length > 0 && recording.complete(mimes.size, length, o.optInt("ended") == 1, if (stuck) (if (visit) 2.0 else 0.6) else 0.35)) {
+                val stuck = moves?.stuck(now) ?: (now - advanced > if (push && there) (if (busy) 2 * PUSH_STUCK_MS else PUSH_STUCK_MS) else TAB_STUCK_MS)
+                if (length > 0 && edge > length - 4 && recording.complete(mimes.size, length, o.optInt("ended") == 1, if (stuck) (if (visit) 2.0 else 0.6) else 0.35)) {
                     note(
                         "플레이어가 넣은 데이터: ${Fmt.size(recording.bytes)} 중 ${Fmt.size(recording.used)} 씀, %.1f초 중 %.1f초, %dp, ".format(length, edge, recording.video?.height ?: 0) +
-                            if (visit) "위치 옮김 ${seeks}번" else if (step > 0) "모자란 뒷부분은 플레이어가 마저 불러옴 (${maxOf(step, pushed)}단계)" else "이미 다 있었음",
+                            if (moves != null) "위치 옮김 ${moves.count}번, 페이지 ${moves.visits}번 엶" else if (step > 0) "모자란 뒷부분은 플레이어가 마저 불러옴 (${maxOf(step, pushed)}단계)" else "이미 다 있었음",
                     )
                     note("모으는 데 %.1f초, 그중 영상 서버를 기다린 시간 %.1f초".format((now - began) / 1000.0, server / 1000.0))
                     return recording
                 }
                 if (stuck) {
                     // The player started over with a new source.
-                    if (visit && o.optInt("now") != 0 && o.optInt("now") != rec && restarts++ < 2) {
-                        recording.close()
-                        recording = Recording(dir)
+                    if (moves != null && o.optInt("now") != 0 && o.optInt("now") != rec && restarts++ < 2) {
+                        recording.goOn()
                         done.clear()
                         rec = 0
-                        edge = 0.0
-                        advanced = now
-                        grew = now
+                        before = length
+                        moves.opened(now)
                         continue
                     }
-                    throw IOException(
-                        "%.1f초 중 %.1f초까지만 받음 (%s 버림, 화질 %d가지".format(length, edge, Fmt.size(recording.bytes), recording.video?.qualities ?: 0) +
-                            (if (visit || !push) "" else if (there) ", 재촉 ${maxOf(step, pushed)}단계" else ", 사이트가 플레이어를 이미 치움") + ")",
-                    )
+                    val why = "%.1f초 중 %.1f초까지만 받음 (%s 버림, 화질 %d가지".format(length, edge, Fmt.size(recording.bytes), recording.video?.qualities ?: 0) +
+                        (if (moves != null || !push) "" else if (there) ", 재촉 ${maxOf(step, pushed)}단계" else ", 사이트가 플레이어를 이미 치움") + ")"
+                    if (again == null) throw Partial(edge, length, why)
+                    renew(if (o.optInt("bad") > 0) "영상 서버가 조각을 막음" else "더 나아가지 않음")
+                    continue
                 }
-                if (!visit && now - began > TAB_LIMIT_MS && (!push || now - advanced > 3_000)) throw IOException("%.0f초 중 %.0f초까지만 재생됨".format(length, edge))
+                if (moves == null && now - began > TAB_LIMIT_MS && (!push || now - advanced > 3_000)) throw Partial(edge, length, "%.0f초 중 %.0f초까지만 재생됨".format(length, edge))
                 if (step > 0 && there && firm && !busy && now - advanced > 5_000) step = 9
-                // The player has filled up and waits for the video to play on: move it to where the next part is missing.
-                // With a lot ahead of it already, a short silence says so.
-                val idle = if (edge - o.optDouble("at", 0.0) > 8) FULL_MS else IDLE_MS
-                if (visit && length > 0 && now - grew > idle) {
-                    // It has been at the start already, and there was nothing.
-                    if (edge == 0.0 && seeks >= 2 && recording.bytes > 0) recording.startsLate = true
-                    seek = (edge + if (seeks % 3 == 2) 0.4 else -0.05).coerceIn(0.0, length)
-                    seeks++
-                    grew = now
-                }
+                // It has been at the start already, and there was nothing.
+                if (to != null && edge == 0.0 && moves.count > 2 && recording.bytes > 0) recording.startsLate = true
+                seek = to
                 Thread.sleep(if (r.data.isNotEmpty()) 30 else 100)
             }
         } catch (e: Exception) {
             recording.close()
             throw e
+        } finally {
+            if (drive) try {
+                ask(from, JSONObject().put("record", 1).put("rec", rec).put("done", JSONArray(List(8) { 1 shl 30 })).put("drive", 2), 3_000) { false }
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -652,8 +732,8 @@ object BrowserLine {
     class Visit(private val app: Context, private val page: String) {
         private var hidden: HiddenPage? = null
 
-        /** Gets the video going and says what plays. */
-        fun start(stopped: () -> Boolean): Look {
+        /** Gets the video going and says what plays. [long]: how long the video is, when that is known and it is a long one. */
+        fun start(long: Double, stopped: () -> Boolean): Look {
             val h = make(app, page, blank = false).get() ?: throw IOException("페이지를 화면 뒤에서 열지 못함")
             hidden = h
             val began = SystemClock.elapsedRealtime()
@@ -666,11 +746,15 @@ object BrowserLine {
                 if (tap) taps++
                 val l = look(h.view, JSONObject().put("play", 1).put("tap", if (tap) 1 else 0), stopped)
                 if (l != null) last = l
-                if (l?.kind != null && (l.length > 0 || l.endless || l.locked)) return l
+                // (An advertisement before it is a video too.)
+                if (l?.kind != null && (l.endless || l.locked || (l.length > 0 && (long < LONG_S || l.length > long * 0.9)))) return l
                 if (now > START_MS) break
                 Thread.sleep(250)
             }
-            throw NotStarted(last?.lines ?: emptyList(), if (h.gone) "페이지가 멈춤" else "${START_MS / 1000}초 안에 영상이 시작되지 않음")
+            throw NotStarted(
+                last?.lines ?: emptyList(),
+                if (h.gone) "페이지가 멈춤" else "${START_MS / 1000}초 안에 영상이 시작되지 않음" + if ((last?.length ?: 0.0) > 0) " (%.0f초짜리 다른 영상만 재생됨)".format(last!!.length) else "",
+            )
         }
 
         /** The video's name in the data the page fetched. */
@@ -686,11 +770,10 @@ object BrowserLine {
     class NotStarted(val lines: List<String>, message: String) : IOException(message)
 
     private const val START_MS = 40_000L
-    private const val STUCK_MS = 45_000L
     private const val TAB_STUCK_MS = 2_500L
     private const val PUSH_STUCK_MS = 14_000L
-    private const val FULL_MS = 600L
-    private const val IDLE_MS = 1_500L
+    /** From how many seconds on a video is a long one. */
+    private const val LONG_S = 180.0
     /** Someone may be watching for an hour: a page of its own is faster then. */
     private const val TAB_LIMIT_MS = 12_000L
 

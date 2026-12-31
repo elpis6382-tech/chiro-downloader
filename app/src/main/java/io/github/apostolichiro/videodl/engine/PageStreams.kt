@@ -301,7 +301,25 @@ object PageStreams {
     l.by = Math.max(0, Math.min(Math.max(by, l.by), Math.min(end - 0.7, long - 1.5) - at));
   }
   // Lets the player of [v] get all of the video for the next [ms], a step further whenever it only waits.
-  var pull = null, loading = 0;
+  // [loading]: pieces on their way; [bad]: pieces that were refused or didn't come.
+  var pull = null, loading = 0, bad = 0, drive = null;
+  // The app moves the video someone is watching, which is the last thing it tries. It is silent for that time and is put
+  // back afterwards, also when the app doesn't come back.
+  function driveOn(v) {
+    if (drive && drive.v !== v) driveOff();
+    if (!drive) {
+      drive = {v: v, at: clock.get.call(v), paused: v.paused, muted: v.muted, timer: setInterval(function() { if (Date.now() > drive.until) driveOff(); }, 1000)};
+      v.muted = true;
+    }
+    drive.until = Date.now() + 40000;
+  }
+  function driveOff() {
+    var d = drive;
+    if (!d) return;
+    drive = null;
+    clearInterval(d.timer);
+    try { d.v.currentTime = d.at; d.v.muted = d.muted; if (d.paused) d.v.pause(); } catch (e) {}
+  }
   function pullOff() { if (pull) { clearInterval(pull.timer); pull = null; leadOff(); } }
   function pullOn(v, ms) {
     var p = pull, until = Date.now() + ms;
@@ -574,13 +592,16 @@ object PageStreams {
     s.ended = ms && ms.readyState === 'ended' ? 1 : 0;
     s.more = 0;
     s.busy = listed.size ? loading : -1;
+    s.bad = bad;
+    if (!alone && q.drive) { if (q.drive === 1 && v) driveOn(v); else driveOff(); }
+    var ours = alone || (drive && drive.v === v);
     if (!alone && v && q.push) try { if (q.push >= 9) { pullOff(); leadOn(v, 9); } else s.step = pullOn(v, 3000).step; } catch (e) {}
     r.took = q.done || [];
     r.tracks.forEach(function(t, i) {
       var from = q.done && q.done[i] || 0;
       if (from < t.from) s.lost = s.lost || 'big';
       // Nobody else needs these again, and the app has them.
-      if (alone) while (t.from < from && t.parts.length) { held -= t.parts.shift().b.byteLength; t.from++; }
+      if (ours) while (t.from < from && t.parts.length) { held -= t.parts.shift().b.byteLength; t.from++; }
       for (var j = Math.max(from - t.from, 0); j < t.parts.length; j++) {
         if (n && n + t.parts[j].b.byteLength > 8000000) { s.more = 1; break; }
         out.push([i, t.parts[j]]);
@@ -594,7 +615,7 @@ object PageStreams {
       all.set(new Uint8Array(o[1].b), at + 16);
       at += 16 + o[1].b.byteLength;
     });
-    if (alone && v) {
+    if (ours && v) {
       if (typeof q.seek === 'number') try { v.currentTime = q.seek; } catch (e) {}
       if (v.paused && (!v.ended || typeof q.seek === 'number')) play(v);
     }
@@ -709,7 +730,7 @@ object PageStreams {
     var answer = get.apply(this, arguments), asked = what && what.url || String(what), piece = listed.has(whole(asked));
     if (piece) loading++;
     function over() { if (piece) { piece = false; loading--; } }
-    if (piece) answer.then(null, over);
+    if (piece) answer.then(function(r) { if (r.status > 399) bad++; }, function(e) { over(); if (!e || e.name !== 'AbortError') bad++; });
     answer.then(function(r) {
       try {
         var type = r.headers.get('content-type') || '', long = +r.headers.get('content-length') || 0;
@@ -760,7 +781,8 @@ object PageStreams {
     try {
       if (listed.has(whole(addresses.get(this)))) {
         loading++;
-        this.addEventListener('loadend', function() { loading--; }, {once: true});
+        this.addEventListener('loadend', function() { loading--; if (this.status > 399) bad++; }, {once: true});
+        this.addEventListener('error', function() { bad++; }, {once: true});
       }
       this.addEventListener('load', function() {
         try {

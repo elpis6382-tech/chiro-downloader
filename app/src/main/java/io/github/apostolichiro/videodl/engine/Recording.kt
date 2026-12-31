@@ -147,6 +147,15 @@ class Recording(private val dir: File) {
     var bytes = 0L
         private set
 
+    // Which track of the page's player is which one here.
+    private val now = mutableMapOf<Int, Track>()
+
+    /** What comes next is from another player with the same video (the page was opened again): it goes on with that. */
+    fun goOn() {
+        now.clear()
+        tracks.values.forEach { it.cut() }
+    }
+
     /** Adds one answer of the page: [track, cut, -, -, offset (8 bytes), size (4)] and the bytes, again and again. Returns how many parts of each track it had. */
     fun add(message: ByteArray, mimes: List<String>): Map<Int, Int> {
         val seen = LinkedHashMap<Int, Int>()
@@ -158,7 +167,11 @@ class Recording(private val dir: File) {
             val n = u32(message, at + 12).toInt()
             at += 16
             if (n < 0 || at + n > message.size) throw IOException("the page's answer is cut short")
-            val t = tracks.getOrPut(i) { Track(mimes.getOrElse(i) { "video/mp4" }, i) }
+            val t = now.getOrPut(i) {
+                val mime = mimes.getOrElse(i) { "video/mp4" }
+                tracks.values.firstOrNull { it !in now.values && it.isVideo == mime.startsWith("video/", ignoreCase = true) }
+                    ?: Track(mime, tracks.size).also { tracks[tracks.size] = it }
+            }
             if (cut) t.cut() else t.add(message, at, n, offset)
             at += n
             bytes += n

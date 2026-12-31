@@ -87,6 +87,9 @@ object Direct {
         val refusedBy: MutableSet<String> = ConcurrentHashMap.newKeySet()
     }
 
+    /** A server refused a piece of a stream, whoever asked: the other pieces needn't be tried. */
+    private class PieceRefused(val host: String, message: String) : IOException(message)
+
     /** The server answered with an error. */
     private class HttpError(val code: Int, val host: String) : IOException("HTTP Error $code")
 
@@ -111,7 +114,7 @@ object Direct {
     /** The first of [sources] that works. Each keeps its pieces apart: two streams' pieces must never be mixed. */
     fun downloadFirst(
         ctx: Context, sources: List<Source>, dir: File, name: String,
-        stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
+        stopped: () -> Boolean, dead: MutableSet<String> = mutableSetOf(), onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         var first: Exception? = null
         // Servers that turned the app away: not asked by the app again for the same video at another address.
@@ -125,6 +128,7 @@ object Direct {
             s.record += "브라우저가 받은 목록: " + (s.seen(s.url)?.let { "있음 (${it.data.size}바이트)" } ?: "없음")
             val ways = if (s.browserFirst) browser + app else app.take(1) + browser + app.drop(1)
             var turnedAway = false
+            var closed: String? = null
             for ((label, net) in ways) {
                 // Other headers only help when it was the headers that were refused.
                 if (net is AppNet && net !== app[0].second && !turnedAway) continue
@@ -133,7 +137,7 @@ object Direct {
                     continue
                 }
                 try {
-                    val f = download(ctx, s.url, s.stream, net, File(dir, Integer.toHexString(s.url.hashCode())), name, s, stopped, onProgress)
+                    val f = download(ctx, s.url, s.stream, net, File(dir, Integer.toHexString(s.url.hashCode())), name, s, stopped, dead, onProgress)
                     (net as? BrowserNet)?.finish()
                     s.record += "성공: $label"
                     s.worked = true
@@ -146,6 +150,7 @@ object Direct {
                     Log.w(TAG, "direct download of ${s.url} failed", e)
                     s.record += "실패: $label - ${e.message}"
                     if (first == null) first = e
+                    if (e is PieceRefused) closed = e.host
                     if (net is AppNet && refused(e)) {
                         turnedAway = true
                         if (e is HttpError) {
@@ -155,6 +160,8 @@ object Direct {
                     }
                 }
             }
+            // Every way of asking was tried there.
+            closed?.let { dead += it }
         }
         throw first ?: IOException("nothing to download")
     }
@@ -218,15 +225,15 @@ object Direct {
     fun download(
         ctx: Context, url: String, h: Headers, dir: File, name: String,
         stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
-    ): File = download(ctx, url, isStream(url), AppNet(h, stopped, mutableListOf()), dir, name, null, stopped, onProgress)
+    ): File = download(ctx, url, isStream(url), AppNet(h, stopped, mutableListOf()), dir, name, null, stopped, emptySet(), onProgress)
 
     private fun download(
         ctx: Context, url: String, stream: Boolean, net: Net, dir: File, name: String, source: Source?,
-        stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
+        stopped: () -> Boolean, dead: Set<String>, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         dir.mkdirs()
         val safe = Engine.outputName(name).replace("%%", "%")
-        if (stream) return hls(ctx, url, net, dir, safe, source, stopped, onProgress)
+        if (stream) return hls(ctx, url, net, dir, safe, source, stopped, dead, onProgress)
         return file(url, (net as AppNet).h, dir, safe, source?.record, stopped, onProgress)
     }
 
@@ -441,7 +448,7 @@ object Direct {
 
     private fun hls(
         ctx: Context, url: String, net: Net, dir: File, name: String, source: Source?,
-        stopped: () -> Boolean, onProgress: (Long, Long?, Float?, Double?) -> Unit,
+        stopped: () -> Boolean, dead: Set<String>, onProgress: (Long, Long?, Float?, Double?) -> Unit,
     ): File {
         var mediaUrl = url
         var playlist = text(url, net)
@@ -458,6 +465,7 @@ object Direct {
         val tracks = listOfNotNull(video, audio)
         // Side by side, so the size estimate holds from the start.
         val pieces = tracks.flatMap { t -> t.segments.indices.map { t to it } }.sortedBy { it.second }
+        hostOf(video.segments.first().url).let { if (it in dead) throw IOException("이미 모든 방법을 막은 영상 서버라 다시 묻지 않음: $it") }
 
         val keys = ConcurrentHashMap<String, ByteArray>()
         val done = AtomicInteger(pieces.count { (t, i) -> t.ok(i).exists() })
@@ -468,14 +476,21 @@ object Direct {
         val futures = mutableListOf<Future<*>>()
         fun fail(e: Throwable): Nothing {
             if (stopped()) throw Stopped()
-            source?.record?.add("조각을 받다가 멈춤 (${done.get()}/${pieces.size}, ${hostOf(pieces[0].first.segments[0].url)}): ${e.message}")
-            throw e
+            val host = hostOf(pieces[0].first.segments[0].url)
+            source?.record?.add("조각을 받다가 멈춤 (${done.get()}/${pieces.size}, $host): ${e.message}")
+            throw if (e is Exception && refused(e)) PieceRefused(host, e.message ?: "") else e
         }
         try {
-            pieces.forEach { (t, i) ->
-                if (t.ok(i).exists()) return@forEach
+            // One piece goes ahead of the others: where that is refused, the rest is not asked for. One from the middle,
+            // as some servers give every piece only once, and the player has had the first ones.
+            val left = pieces.filterNot { (t, i) -> t.ok(i).exists() }
+            val scout = left.getOrNull(left.size / 2)?.takeIf { left.size > 8 }
+            val clear = java.util.concurrent.CountDownLatch(if (scout == null) 0 else 1)
+            (listOfNotNull(scout) + left.filter { it !== scout }).forEach { p ->
+                val (t, i) = p
                 val seg = t.segments[i]
                 futures += pool.submit {
+                    if (p !== scout) clear.await()
                     if (broken.get() != null) return@submit
                     try {
                         var data = net.bytes(seg.url, got)
@@ -490,6 +505,8 @@ object Direct {
                         done.incrementAndGet()
                     } catch (e: Exception) {
                         broken.compareAndSet(null, e)
+                    } finally {
+                        if (p === scout) clear.countDown()
                     }
                 }
             }
